@@ -16,6 +16,27 @@ import { type FlowGraphMeshPickEventBlock } from "./Blocks/Event/flowGraphMeshPi
 import { _IsDescendantOf } from "./utils";
 import { type IFlowGraphValidationResult, ValidateFlowGraphWithBlockList } from "./flowGraphValidator";
 import { RandomGUID } from "../Misc/guid";
+import { Tools } from "../Misc/tools.pure";
+import { AbstractEngine } from "../Engines/abstractEngine";
+import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
+
+// UMD global names for the flow graph editor bundle (mirrors nodeGeometry.ts / nodeRenderGraph.ts).
+declare let FLOWGRAPHEDITOR: any;
+declare let BABYLON: any;
+
+/**
+ * Interface used to configure the launch of the flow graph editor.
+ */
+export interface IFlowGraphEditorLaunchOptions {
+    /** Define the URL to load the flow graph editor script from */
+    editorURL?: string;
+    /** Additional configuration forwarded to `FlowGraphEditor.Show()` (e.g. hostScene, hostElement) */
+    flowGraphEditorConfig?: {
+        hostScene?: Scene;
+        hostElement?: HTMLElement;
+        attachToLiveScene?: boolean;
+    };
+}
 
 export const enum FlowGraphState {
     /**
@@ -95,6 +116,39 @@ export class FlowGraph {
      * A unique identifier for this graph. Auto-generated if not provided.
      */
     public uniqueId: string;
+
+    /**
+     * Optional host-format metadata associated with this graph.
+     */
+    public metadata?: any;
+
+    /**
+     * Define the URL to load the flow graph editor script from.
+     */
+    public static EditorURL = `${Tools._DefaultCdnUrl}/v${AbstractEngine.Version}/flowGraphEditor/babylon.flowGraphEditor.js`;
+
+    private _BJSFLOWGRAPHEDITOR = this._getGlobalFlowGraphEditor();
+
+    /** @returns the flow graph editor from a UMD bundle or the BABYLON global, or undefined if not loaded */
+    private _getGlobalFlowGraphEditor(): any {
+        // UMD global name detection from bundle metadata. rollup-built UMD bundles may expose the
+        // editor class on `.default.FlowGraphEditor`, so unwrap that case before falling back to
+        // the BABYLON global emitted from the editor entry point.
+        if (typeof FLOWGRAPHEDITOR !== "undefined") {
+            if ((FLOWGRAPHEDITOR as any).FlowGraphEditor) {
+                return FLOWGRAPHEDITOR;
+            }
+            if ((FLOWGRAPHEDITOR as any).default?.FlowGraphEditor) {
+                return (FLOWGRAPHEDITOR as any).default;
+            }
+        }
+
+        if (typeof BABYLON !== "undefined" && typeof BABYLON.FlowGraphEditor !== "undefined") {
+            return BABYLON;
+        }
+
+        return undefined;
+    }
 
     /**
      * An observable that is triggered when the state of the graph changes.
@@ -190,7 +244,7 @@ export class FlowGraph {
         if (this._eventObserver) {
             return;
         }
-        this._eventObserver = this._sceneEventCoordinator.onEventTriggeredObservable.add((event) => {
+        this._eventObserver = this._sceneEventCoordinator.onEventTriggeredObservable.add((event, eventState) => {
             if (event.type === FlowGraphEventType.SceneDispose) {
                 this.dispose();
                 return;
@@ -200,13 +254,40 @@ export class FlowGraph {
                 return;
             }
 
+            const propagationStops =
+                event.type === FlowGraphEventType.MeshPick || event.type === FlowGraphEventType.PointerOver || event.type === FlowGraphEventType.PointerOut
+                    ? ([] as AbstractMesh[])
+                    : undefined;
+            const payload = event.payload as { mesh?: AbstractMesh; pickInfo?: { pickedMesh?: AbstractMesh } } | undefined;
+            const source = payload?.pickInfo?.pickedMesh ?? payload?.mesh;
             for (const context of this._executionContexts) {
                 const order = this._getContextualOrder(event.type, context);
                 for (const block of order) {
-                    // iterate contexts
-                    if (!block._executeEvent(context, event.payload)) {
+                    const eventBlock = block as FlowGraphEventBlock & {
+                        _getReferencedMesh?: (context: FlowGraphContext) => AbstractMesh | undefined;
+                    };
+                    const target = eventBlock._getReferencedMesh?.(context);
+                    if (source && target && propagationStops?.some((stoppedTarget) => stoppedTarget !== target && _IsDescendantOf(source, target))) {
+                        continue;
+                    }
+                    const eventKey = eventBlock.eventKey;
+                    this._coordinator._beginEventDispatch(eventKey, eventState);
+                    let shouldContinue: boolean;
+                    let dispatch: ReturnType<FlowGraphCoordinator["_endEventDispatch"]>;
+                    try {
+                        shouldContinue = block._executeEvent(context, event.payload);
+                    } finally {
+                        dispatch = this._coordinator._endEventDispatch();
+                    }
+                    if (dispatch?.propagationStopped && target) {
+                        propagationStops?.push(target);
+                    }
+                    if (eventState.skipNextObservers || !shouldContinue) {
                         break;
                     }
+                }
+                if (eventState.skipNextObservers) {
+                    break;
                 }
             }
             // custom behavior(s) of specific events
@@ -255,6 +336,15 @@ export class FlowGraph {
         // Rebuild with the new scene
         (this as { _scene: Scene })._scene = scene;
         this._scene.constantlyUpdateMeshUnderPointer = true; // ensure pointer info is always up to date for event blocks that need it
+        // Re-resolve node references (e.g. meshes targeted by Get/Set property blocks) against the
+        // new scene. This is required when the graph was parsed before its scene was populated (for
+        // example an editor that loads a graph from a snippet first and the referenced scene second):
+        // the references would otherwise stay bound to nodes from the old/disposed scene.
+        for (const block of this._allBlocks) {
+            for (const input of block.dataInputs) {
+                input._reresolveDefaultValueForScene(scene);
+            }
+        }
         this._sceneEventCoordinator = new FlowGraphSceneEventCoordinator(this._scene);
         // Pre-attach the event observer so that events from the new
         // coordinator are routed to the graph immediately.  The handler
@@ -437,8 +527,9 @@ export class FlowGraph {
     /**
      * Starts the flow graph. Initializes the event blocks and starts listening to events.
      * Can also be called to resume from a paused state.
+     * @param skipSceneReadyCheck whether to activate the startup event immediately even when the scene is not yet ready
      */
-    public start() {
+    public start(skipSceneReadyCheck: boolean = false) {
         if (this.state === FlowGraphState.Started) {
             return;
         }
@@ -455,7 +546,7 @@ export class FlowGraph {
         // the flag and handle the ready state ourselves.
         if (!resumingFromPause) {
             this._sceneEventCoordinator.sceneReadyTriggered = false;
-            if (this._scene.isReady(true)) {
+            if (skipSceneReadyCheck || this._scene.isReady(true)) {
                 this._sceneEventCoordinator.sceneReadyTriggered = true;
                 this._sceneEventCoordinator.onEventTriggeredObservable.notifyObservers({ type: FlowGraphEventType.SceneReady });
             } else {
@@ -487,15 +578,28 @@ export class FlowGraph {
     private _getContextualOrder(type: FlowGraphEventType, context: FlowGraphContext): FlowGraphEventBlock[] {
         const order = this._eventBlocks[type].sort((a, b) => b.initPriority - a.initPriority);
 
-        if (type === FlowGraphEventType.MeshPick) {
+        if (type === FlowGraphEventType.MeshPick || type === FlowGraphEventType.PointerOver || type === FlowGraphEventType.PointerOut) {
             const meshPickOrder = [] as FlowGraphEventBlock[];
             for (const block1 of order) {
-                // If the block is a mesh pick, guarantee that picks of children meshes come before picks of parent meshes
-                const mesh1 = (block1 as FlowGraphMeshPickEventBlock).asset.getValue(context);
+                const mesh1 =
+                    type === FlowGraphEventType.MeshPick
+                        ? (block1 as FlowGraphMeshPickEventBlock).asset.getValue(context)
+                        : (
+                              block1 as FlowGraphEventBlock & {
+                                  _getReferencedMesh: (context: FlowGraphContext) => AbstractMesh;
+                              }
+                          )._getReferencedMesh(context);
                 let i = 0;
                 for (; i < order.length; i++) {
                     const block2 = order[i];
-                    const mesh2 = (block2 as FlowGraphMeshPickEventBlock).asset.getValue(context);
+                    const mesh2 =
+                        type === FlowGraphEventType.MeshPick
+                            ? (block2 as FlowGraphMeshPickEventBlock).asset.getValue(context)
+                            : (
+                                  block2 as FlowGraphEventBlock & {
+                                      _getReferencedMesh: (context: FlowGraphContext) => AbstractMesh;
+                                  }
+                              )._getReferencedMesh(context);
                     if (mesh1 && mesh2 && _IsDescendantOf(mesh1, mesh2)) {
                         break;
                     }
@@ -511,7 +615,17 @@ export class FlowGraph {
      * Disposes of the flow graph. Cancels any pending tasks and removes all event listeners.
      */
     public dispose() {
+        // Always release the scene-event wiring, even for a stopped or never-started graph.
+        // The scene event coordinator attaches per-frame, pointer and keyboard observers to the
+        // scene in its constructor, so a graph that is removed from its coordinator (or disposed)
+        // while stopped would otherwise leak those observers and keep incurring per-frame overhead.
+        this._detachEventObserver();
+        this._sceneEventCoordinator.dispose();
         if (this.state === FlowGraphState.Stopped) {
+            // Nothing is executing, so there is no run state to clear. Authored blocks are left
+            // intact on purpose: the editor re-points a stopped graph across preview scenes via
+            // setScene(), and each preview scene disposal raises a SceneDispose event that calls
+            // dispose() here. Wiping the blocks would destroy the user's graph on every reset.
             return;
         }
         this.state = FlowGraphState.Stopped;
@@ -524,8 +638,6 @@ export class FlowGraph {
             this._eventBlocks[type as FlowGraphEventType].length = 0;
         }
         this._allBlocks.length = 0;
-        this._detachEventObserver();
-        this._sceneEventCoordinator.dispose();
     }
 
     /**
@@ -584,6 +696,9 @@ export class FlowGraph {
     public serialize(serializationObject: any = {}, valueSerializeFunction?: (key: string, value: any, serializationObject: any) => void) {
         serializationObject.name = this.name;
         serializationObject.uniqueId = this.uniqueId;
+        if (this.metadata !== undefined) {
+            serializationObject.metadata = this.metadata;
+        }
         serializationObject.allBlocks = [];
         // Collect all blocks: traversal-reachable ones plus any registered
         // orphans in _allBlocks (e.g. disconnected blocks in the editor).
@@ -607,5 +722,48 @@ export class FlowGraph {
             context.serialize(serializedContext, valueSerializeFunction);
             serializationObject.executionContexts.push(serializedContext);
         }
+    }
+
+    /**
+     * Launches the flow graph editor for this graph.
+     * The editor is lazy-loaded from {@link FlowGraph.EditorURL} the first time it is used.
+     * @param config defines the configuration of the editor
+     * @returns a promise fulfilled when the editor is visible
+     */
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    public async edit(config?: IFlowGraphEditorLaunchOptions): Promise<void> {
+        return await new Promise((resolve) => {
+            this._BJSFLOWGRAPHEDITOR = this._BJSFLOWGRAPHEDITOR || this._getGlobalFlowGraphEditor();
+            if (typeof this._BJSFLOWGRAPHEDITOR === "undefined") {
+                const editorUrl = config && config.editorURL ? config.editorURL : FlowGraph.EditorURL;
+
+                // Load the editor bundle and add it to the DOM.
+                Tools.LoadBabylonScript(editorUrl, () => {
+                    this._BJSFLOWGRAPHEDITOR = this._BJSFLOWGRAPHEDITOR || this._getGlobalFlowGraphEditor();
+                    this._createFlowGraphEditor(config?.flowGraphEditorConfig);
+                    resolve();
+                });
+            } else {
+                this._createFlowGraphEditor(config?.flowGraphEditorConfig);
+                resolve();
+            }
+        });
+    }
+
+    /**
+     * Creates the flow graph editor window.
+     * @param additionalConfig additional configuration forwarded to `FlowGraphEditor.Show()`
+     */
+    private _createFlowGraphEditor(additionalConfig?: any) {
+        const editorConfig: any = {
+            flowGraph: this,
+            hostScene: this._scene,
+            // edit() always targets the developer's own live graph and scene, so the editor should
+            // attach to that scene instead of spinning up a throwaway preview scene. A caller can
+            // still override this via additionalConfig.
+            attachToLiveScene: true,
+            ...additionalConfig,
+        };
+        this._BJSFLOWGRAPHEDITOR.FlowGraphEditor.Show(editorConfig);
     }
 }

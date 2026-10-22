@@ -1,5 +1,6 @@
 /** Pure barrel — re-exports only side-effect-free modules */
 /* eslint-disable import/export */
+export * from "./engine.alphaToCoverage.pure";
 export * from "./engine.alpha.pure";
 export * from "./engine.debugging.pure";
 export * from "./engine.query.pure";
@@ -14,6 +15,7 @@ export * from "./engine.prefilteredCubeTexture.pure";
 export * from "./engine.renderTarget.pure";
 export * from "./engine.renderTargetCube.pure";
 export * from "./engine.renderTargetTexture.pure";
+export * from "./engine.texture2DArrayImageSource.pure";
 export * from "./engine.uniformBuffer.pure";
 export * from "./engine.dynamicBuffer.pure";
 export * from "./engine.readTexture.pure";

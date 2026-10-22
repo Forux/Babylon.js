@@ -17,7 +17,7 @@ import { type SubMesh } from "core/Meshes/subMesh";
 import { type Mesh } from "core/Meshes/mesh";
 import { Scene } from "core/scene";
 import { RegisterClass } from "core/Misc/typeStore";
-import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { _ShaderImportLoader } from "core/Misc/shaderImportLoader";
 
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
 import { AddClipPlaneUniforms, BindClipPlane } from "core/Materials/clipPlaneMaterialHelper";
@@ -83,32 +83,32 @@ export class TriPlanarMaterial extends PushMaterial {
     @serializeAsTexture("diffuseTextureX")
     private _diffuseTextureX: BaseTexture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTextureX: BaseTexture;
+    public accessor diffuseTextureX: BaseTexture;
 
     @serializeAsTexture("diffuseTexturY")
     private _diffuseTextureY: BaseTexture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTextureY: BaseTexture;
+    public accessor diffuseTextureY: BaseTexture;
 
     @serializeAsTexture("diffuseTextureZ")
     private _diffuseTextureZ: BaseTexture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTextureZ: BaseTexture;
+    public accessor diffuseTextureZ: BaseTexture;
 
     @serializeAsTexture("normalTextureX")
     private _normalTextureX: BaseTexture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public normalTextureX: BaseTexture;
+    public accessor normalTextureX: BaseTexture;
 
     @serializeAsTexture("normalTextureY")
     private _normalTextureY: BaseTexture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public normalTextureY: BaseTexture;
+    public accessor normalTextureY: BaseTexture;
 
     @serializeAsTexture("normalTextureZ")
     private _normalTextureZ: BaseTexture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public normalTextureZ: BaseTexture;
+    public accessor normalTextureZ: BaseTexture;
 
     @serialize()
     public tileSize: number = 1;
@@ -125,14 +125,17 @@ export class TriPlanarMaterial extends PushMaterial {
     @serialize("disableLighting")
     private _disableLighting = false;
     @expandToProperty("_markAllSubMeshesAsLightsDirty")
-    public disableLighting: boolean;
+    public accessor disableLighting: boolean;
 
     @serialize("maxSimultaneousLights")
     private _maxSimultaneousLights = 4;
     @expandToProperty("_markAllSubMeshesAsLightsDirty")
-    public maxSimultaneousLights: number;
+    public accessor maxSimultaneousLights: number;
 
-    private _shadersLoaded = false;
+    private static readonly _ShaderLoader = /*#__PURE__*/ new _ShaderImportLoader(
+        () => [import("./triplanar.vertex"), import("./triplanar.fragment")],
+        () => [import("./wgsl/triplanar.vertex"), import("./wgsl/triplanar.fragment")]
+    );
 
     /**
      * Instantiates a TriPlanar Material in the given scene
@@ -326,17 +329,7 @@ export class TriPlanarMaterial extends PushMaterial {
                         onError: this.onError,
                         indexParameters: { maxSimultaneousLights: this.maxSimultaneousLights },
                         shaderLanguage: this._shaderLanguage,
-                        extraInitializationsAsync: this._shadersLoaded
-                            ? undefined
-                            : async () => {
-                                  if (this.shaderLanguage === ShaderLanguage.WGSL) {
-                                      await Promise.all([import("./wgsl/triplanar.vertex"), import("./wgsl/triplanar.fragment")]);
-                                  } else {
-                                      await Promise.all([import("./triplanar.vertex"), import("./triplanar.fragment")]);
-                                  }
-
-                                  this._shadersLoaded = true;
-                              },
+                        extraInitializationsAsync: TriPlanarMaterial._ShaderLoader.getLoadCallback(this._shaderLanguage),
                     },
                     engine
                 ),

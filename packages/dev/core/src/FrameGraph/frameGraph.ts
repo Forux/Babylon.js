@@ -42,7 +42,8 @@ export class FrameGraph implements IDisposable {
     private readonly _initAsyncPromises: Promise<unknown>[] = [];
     private _currentProcessedTask: FrameGraphTask | null = null;
     private _whenReadyAsyncCancel: Nullable<() => void> = null;
-    private _importPromise: Promise<any>;
+    private _importPromise: Promise<void>;
+    private _needsPreviousWorldMatrices = false;
 
     /**
      * Name of the frame graph
@@ -111,7 +112,15 @@ export class FrameGraph implements IDisposable {
     ) {
         this._scene = scene;
         this._engine = scene.getEngine();
-        this._importPromise = this._engine.isWebGPU ? import("../Engines/WebGPU/Extensions/engine.multiRender") : import("../Engines/Extensions/engine.multiRender");
+        this._importPromise = (async () => {
+            if (this._engine.isWebGPU) {
+                const module = await import("../Engines/WebGPU/Extensions/engine.multiRender.pure");
+                module.RegisterEnginesWebGPUExtensionsEngineMultiRender();
+            } else {
+                const module = await import("../Engines/Extensions/engine.multiRender.pure");
+                module.RegisterEnginesExtensionsEngineMultiRender();
+            }
+        })();
         this.textureManager = new FrameGraphTextureManager(this._engine, debugTextures, scene);
         this._passContext = new FrameGraphContext(this._engine, this.textureManager, scene);
         this._renderContext = new FrameGraphRenderContext(this._engine, this.textureManager, scene);
@@ -180,6 +189,15 @@ export class FrameGraph implements IDisposable {
 
         this._tasks.push(task);
         this._initAsyncPromises.push(task.initAsync());
+    }
+
+    /** @internal */
+    public _requestPreviousWorldMatrices(): void {
+        this._needsPreviousWorldMatrices = true;
+    }
+
+    private _updateSceneNeedsPreviousWorldMatrices(): void {
+        this._scene._setPreviousWorldMatricesRequired(this, this._needsPreviousWorldMatrices);
     }
 
     /**
@@ -259,6 +277,7 @@ export class FrameGraph implements IDisposable {
 
             await this._whenAsynchronousInitializationDoneAsync();
 
+            this._needsPreviousWorldMatrices = false;
             for (const task of this._tasks) {
                 task._reset();
 
@@ -270,6 +289,8 @@ export class FrameGraph implements IDisposable {
                 this.textureManager._isRecordingTask = false;
                 this._currentProcessedTask = null;
             }
+
+            this._updateSceneNeedsPreviousWorldMatrices();
 
             this.textureManager._allocateTextures(this.optimizeTextureAllocation ? this._tasks : undefined);
 
@@ -294,6 +315,8 @@ export class FrameGraph implements IDisposable {
             this._tasks.length = 0;
             this._currentProcessedTask = null;
             this.textureManager._isRecordingTask = false;
+            this._needsPreviousWorldMatrices = false;
+            this._updateSceneNeedsPreviousWorldMatrices();
             throw e;
         } finally {
             this.pausedExecution = false;
@@ -399,6 +422,8 @@ export class FrameGraph implements IDisposable {
         }
 
         this._tasks.length = 0;
+        this._needsPreviousWorldMatrices = false;
+        this._updateSceneNeedsPreviousWorldMatrices();
         this.textureManager._releaseTextures();
         this._currentProcessedTask = null;
     }

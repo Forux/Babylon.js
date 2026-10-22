@@ -9,10 +9,10 @@
 # Variable groups:
 #   - BabylonJS-CI-Infrastructure
 #   - BabylonJS-Deployment (DEPLOY_TOKEN, DEPLOYMENT_SERVER)
+#   - NPM_Publish (NPM_TOKEN)
 #
 # Secret variables (configure in pipeline UI):
 #   - GitHubPAT
-#   - NPM_TOKEN
 # =============================================================================
 
 trigger:
@@ -29,6 +29,7 @@ pr: none
 variables:
     - group: BabylonJS-CI-Infrastructure
     - group: BabylonJS-Deployment
+    - group: NPM_Publish
 
 pool:
     vmImage: ubuntu-latest
@@ -36,6 +37,7 @@ pool:
 jobs:
     - job: PublishToNpm
       displayName: "Publish to npm"
+      timeoutInMinutes: 120
       steps:
           - checkout: self
             clean: true
@@ -43,21 +45,34 @@ jobs:
             fetchTags: true
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             inputs:
-                version: "22.x"
+                version: "24.x"
 
           - bash: |
+                set -euo pipefail
+                set +x
+
                 git config --global user.email "$(BOT_EMAIL)"
                 git config --global user.name "Babylon.js Platform"
-                git remote rm origin
-                git remote add origin https://$(GitHubPAT)@github.com/BabylonJS/Babylon.js.git
-                git fetch origin
-                git checkout $(Build.SourceBranchName)
-            displayName: "prepare git"
 
-          - bash: npm install
-            displayName: "npm install"
+                repoUrl="https://github.com/BabylonJS/Babylon.js.git"
+                git remote set-url origin "$repoUrl"
+
+                auth=$(printf 'x-access-token:%s' "$GITHUB_PAT" | base64 | tr -d '\r\n')
+                echo "##vso[task.setsecret]${auth}"
+                git config --local --replace-all \
+                    "http.${repoUrl}.extraheader" \
+                    "Authorization: Basic ${auth}"
+
+                git fetch origin
+                git checkout "$(Build.SourceBranchName)"
+            displayName: "prepare git"
+            env:
+                GITHUB_PAT: $(GitHubPAT)
+
+          - bash: npm ci
+            displayName: "npm ci"
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
                 PUPPETEER_SKIP_DOWNLOAD: "true"
@@ -114,6 +129,14 @@ jobs:
             displayName: "push to git"
 
           - bash: |
+                set -euo pipefail
+                pv=$(jq -r '.version' ./packages/public/umd/babylonjs/package.json)
+                releaseCommit=$(git rev-parse "${pv}^{commit}")
+                echo "##vso[task.setvariable variable=PackageVersion]${pv}"
+                echo "##vso[task.setvariable variable=ReleaseCommit]${releaseCommit}"
+            displayName: "Get release version and commit"
+
+          - bash: |
                 npm run prepare-snapshot
 
                 zip -r $(Build.ArtifactStagingDirectory)/cdnSnapshot.zip .snapshot
@@ -128,26 +151,21 @@ jobs:
                 gitHubConnection: "$(GITHUB_SERVICE_CONNECTION)"
                 repositoryName: "BabylonJS/Babylon.js"
                 action: create
-                target: master
-                tagSource: gitTag
+                target: "$(ReleaseCommit)"
+                tagSource: userSpecifiedTag
+                tag: "$(PackageVersion)"
                 assets: "$(Build.ArtifactStagingDirectory)/cdnSnapshot.zip"
                 isDraft: false
                 isPreRelease: false
                 addChangeLog: false
                 releaseNotesFilePath: ".build/release-notes.md"
 
-          - bash: |
-                pv=$(jq -r '.version' ./packages/public/umd/babylonjs/package.json)
-                echo "##vso[task.setvariable variable=PackageVersion]${pv}"
-            displayName: "Get version"
-            continueOnError: true
-
           - script: |
                 cd .snapshot
                 zip -r ../snapshot.zip *
                 cd ..
 
-                curl $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
+                curl --fail-with-body --silent --show-error $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
                   -H "Content-Type: multipart/form-data" \
                   -H "Authorization: Bearer $(DEPLOY_TOKEN)" \
                   -F "path=cdn/master/v$(PackageVersion)" \
@@ -174,7 +192,7 @@ jobs:
                 zip ../../../../fileSize.zip fileSizes.json
                 cd ../../../..
 
-                curl $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
+                curl --fail-with-body --silent --show-error $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
                   -H "Content-Type: multipart/form-data" \
                   -H "Authorization: Bearer $(DEPLOY_TOKEN)" \
                   -F "path=cdn/master/v$(PackageVersion)" \

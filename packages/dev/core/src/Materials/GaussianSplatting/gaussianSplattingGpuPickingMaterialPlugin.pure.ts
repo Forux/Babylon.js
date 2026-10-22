@@ -8,7 +8,7 @@ import { type UniformBuffer } from "../uniformBuffer";
 import { type MaterialDefines } from "../materialDefines";
 import { MaterialPluginBase } from "../materialPluginBase.pure";
 import { ShaderLanguage } from "../shaderLanguage";
-import { GetGaussianSplattingMaxPartCount, type GaussianSplattingMaterial } from "./gaussianSplattingMaterial.pure";
+import { GetGaussianSplattingMaxPartCount, GetPartIndexVaryingDeclaration, type GaussianSplattingMaterial } from "./gaussianSplattingMaterial.pure";
 import { RegisterClass } from "../../Misc/typeStore";
 
 /**
@@ -26,6 +26,8 @@ export class GaussianSplattingGpuPickingMaterialPlugin extends MaterialPluginBas
     private _partVisibility: number[] = [];
     private _defaultPartVisibility: number[] = [];
     private _maxPartCount: number;
+    private _enableDepthPicking = false;
+    private _enablePackedDepthPicking = false;
 
     /**
      * Creates a new GaussianSplattingGpuPickingMaterialPlugin.
@@ -33,11 +35,38 @@ export class GaussianSplattingGpuPickingMaterialPlugin extends MaterialPluginBas
      * @param maxPartCount The maximum number of parts supported for compound meshes.
      */
     constructor(material: GaussianSplattingMaterial, maxPartCount?: number) {
-        super(material, "GaussianSplatGpuPicking", 200);
+        super(material, "GaussianSplatGpuPicking", 230, {
+            GPUPICKER_DEPTH: false,
+            GPUPICKER_PACK_DEPTH: false,
+        });
 
         this._maxPartCount = maxPartCount ?? GetGaussianSplattingMaxPartCount(material.getScene().getEngine());
         this._defaultPartVisibility = new Array(this._maxPartCount).fill(1.0);
         this._enable(true);
+    }
+
+    /**
+     * Enables writing the GPU picker depth MRT attachment.
+     */
+    public set enableDepthPicking(value: boolean) {
+        if (this._enableDepthPicking === value) {
+            return;
+        }
+
+        this._enableDepthPicking = value;
+        this.markAllDefinesAsDirty();
+    }
+
+    /**
+     * Enables byte-packed depth output for the GPU picker depth MRT attachment.
+     */
+    public set enablePackedDepthPicking(value: boolean) {
+        if (this._enablePackedDepthPicking === value) {
+            return;
+        }
+
+        this._enablePackedDepthPicking = value;
+        this.markAllDefinesAsDirty();
     }
 
     /**
@@ -138,6 +167,15 @@ export class GaussianSplattingGpuPickingMaterialPlugin extends MaterialPluginBas
     }
 
     /**
+     * Sets the defines for the next rendering.
+     * @param defines the list of defines to update
+     */
+    public override prepareDefines(defines: MaterialDefines): void {
+        defines["GPUPICKER_DEPTH"] = this._enableDepthPicking;
+        defines["GPUPICKER_PACK_DEPTH"] = this._enableDepthPicking && this._enablePackedDepthPicking;
+    }
+
+    /**
      * Returns custom shader code to inject GPU picking color output.
      *
      * @param shaderType "vertex" or "fragment"
@@ -154,7 +192,7 @@ export class GaussianSplattingGpuPickingMaterialPlugin extends MaterialPluginBas
     private _getCustomCodeGLSL(shaderType: string): Nullable<{ [pointName: string]: string }> {
         if (shaderType === "vertex") {
             return {
-                CUSTOM_VERTEX_DEFINITIONS: `varying float vPartIndex;`,
+                CUSTOM_VERTEX_DEFINITIONS: GetPartIndexVaryingDeclaration(ShaderLanguage.GLSL),
                 CUSTOM_VERTEX_UPDATE: `
 #if IS_COMPOUND
     vPartIndex = float(splat.partIndex);
@@ -166,7 +204,7 @@ export class GaussianSplattingGpuPickingMaterialPlugin extends MaterialPluginBas
         } else if (shaderType === "fragment") {
             return {
                 CUSTOM_FRAGMENT_DEFINITIONS: `
-varying float vPartIndex;
+${GetPartIndexVaryingDeclaration(ShaderLanguage.GLSL)}
 #if IS_COMPOUND
 uniform vec3 partPickingColors[${this._maxPartCount}];
 #else
@@ -190,7 +228,7 @@ uniform vec3 pickingColor;
     private _getCustomCodeWGSL(shaderType: string): Nullable<{ [pointName: string]: string }> {
         if (shaderType === "vertex") {
             return {
-                CUSTOM_VERTEX_DEFINITIONS: `varying vPartIndex: f32;`,
+                CUSTOM_VERTEX_DEFINITIONS: GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL),
                 CUSTOM_VERTEX_UPDATE: `
 #if IS_COMPOUND
     vertexOutputs.vPartIndex = f32(splat.partIndex);
@@ -202,7 +240,7 @@ uniform vec3 pickingColor;
         } else if (shaderType === "fragment") {
             return {
                 CUSTOM_FRAGMENT_DEFINITIONS: `
-varying vPartIndex: f32;
+${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
 #if IS_COMPOUND
 uniform partPickingColors: array<vec3f, ${this._maxPartCount}>;
 #else

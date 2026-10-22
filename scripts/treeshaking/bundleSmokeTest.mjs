@@ -16,16 +16,74 @@
  */
 
 import { writeFileSync, mkdirSync, readFileSync, rmSync, statSync } from "fs";
-import { join, resolve, dirname } from "path";
+import { join, resolve, dirname, relative } from "path";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
+import { spawnSync } from "child_process";
+import { resolvePackageFromArgv, SUPPORTED_PACKAGES, packageArgs, getPackageConfig } from "./packageConfig.mjs";
+import { readSideEffectsManifest } from "./sideEffectsManifest.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const REPO_ROOT = resolve(__dirname, "../..");
+const PACKAGE = resolvePackageFromArgv();
 const TMP_DIR = join(REPO_ROOT, "scripts/treeshaking/.tmp");
 const CORE_DIST = join(REPO_ROOT, "packages/dev/core/dist");
+const SERIALIZERS_DIST = join(REPO_ROOT, "packages/dev/serializers/dist");
+// Dist of the package under test. GUI tests also bundle Core to validate purity
+// across that package boundary; other secondary package dependencies stay external.
+const PKG_DIST = join(REPO_ROOT, "packages/dev", PACKAGE, "dist");
 const IS_ADO = !!process.env.TF_BUILD;
+
+function toPosixPath(filePath) {
+    return filePath.split(/[/\\]+/).join("/");
+}
+
+function createBundlePackageContext(packageName, distRoot) {
+    const packageConfig = getPackageConfig(packageName);
+    const sideEffectFiles = new Set(
+        readSideEffectsManifest(packageConfig.manifestDir)
+            .manifest.filter((entry) => entry.sideEffects.some((sideEffect) => sideEffect.type !== "declare-module"))
+            .map((entry) => toPosixPath(entry.file))
+    );
+
+    return { distRoot, sideEffectFiles };
+}
+
+const bundlePackageContexts = [createBundlePackageContext(PACKAGE, PKG_DIST)];
+if (PACKAGE === "gui") {
+    bundlePackageContexts.push(createBundlePackageContext("core", CORE_DIST));
+}
+
+function getBundledModuleSideEffects(id) {
+    const cleanId = id.split("?")[0];
+    for (const context of bundlePackageContexts) {
+        const relPath = toPosixPath(relative(context.distRoot, cleanId));
+        if (relPath === ".." || relPath.startsWith("../") || !relPath.endsWith(".js")) {
+            continue;
+        }
+
+        const sourcePath = relPath.slice(0, -".js".length) + ".ts";
+        return sourcePath === "index.ts" || sourcePath.endsWith("/index.ts") || context.sideEffectFiles.has(sourcePath);
+    }
+
+    return null;
+}
+
+function resolveCoreImport(source) {
+    if (PACKAGE !== "gui") {
+        return null;
+    }
+    if (source === "core") {
+        return join(CORE_DIST, "index.js");
+    }
+    if (!source.startsWith("core/")) {
+        return null;
+    }
+
+    const subpath = source.substring("core/".length);
+    return join(CORE_DIST, subpath.endsWith(".js") ? subpath : `${subpath}.js`);
+}
 
 function adoError(msg) {
     if (IS_ADO) {
@@ -63,11 +121,12 @@ function fileSize(path) {
  * @property {string} entryCode - JS code for the entry file
  * @property {number} maxBundleSizeBytes - Threshold for the test to pass
  * @property {number} [minBundleSizeBytes] - Lower threshold for sanity cases that must retain imported code
+ * @property {string[]} [forbiddenStrings] - Strings that must not appear in the bundled output
  * @property {string} description
  */
 
 /** @type {TestCase[]} */
-const TEST_CASES = [
+const CORE_TEST_CASES = [
     {
         name: "thinmaths-import",
         entryCode: `import "${CORE_DIST}/Maths/ThinMaths/index.js";\n`,
@@ -179,6 +238,19 @@ const TEST_CASES = [
         description: "Import + call of registration function should bundle correctly (sanity check)",
     },
     {
+        name: "texture-loaders-registration-pure-bare",
+        entryCode: `import "${CORE_DIST}/Engines/AbstractEngine/abstractEngine.textureLoaders.pure.js";\n`,
+        maxBundleSizeBytes: 500,
+        description: "Bare import of the texture loader registration module should produce a near-empty bundle",
+    },
+    {
+        name: "texture-loaders-registration-pure-named-call",
+        entryCode: `import { RegisterAbstractEngineTextureLoaders } from "${CORE_DIST}/Engines/AbstractEngine/abstractEngine.textureLoaders.pure.js";\nRegisterAbstractEngineTextureLoaders();\n`,
+        maxBundleSizeBytes: Infinity,
+        minBundleSizeBytes: 100,
+        description: "Import + call of the texture loader registration function should retain its implementation",
+    },
+    {
         name: "registration-types-only",
         entryCode: `import "${CORE_DIST}/Buffers/buffer.align.types.js";\n`,
         maxBundleSizeBytes: 500,
@@ -195,9 +267,87 @@ const TEST_CASES = [
         entryCode: `import { RegisterDepthRendererSceneComponent } from "${CORE_DIST}/Rendering/depthRendererSceneComponent.pure.js";\nimport { DepthRenderer } from "${CORE_DIST}/Rendering/depthRenderer.pure.js";\nRegisterDepthRendererSceneComponent(DepthRenderer);\n`,
         maxBundleSizeBytes: Infinity,
         minBundleSizeBytes: 100,
+        forbiddenStrings: ["GaussianSplattingMeshBase"],
         description: "Import + call of scene component registration function should bundle correctly",
     },
 ];
+
+/**
+ * Per-package smoke test cases. Secondary packages prove that an unused,
+ * side-effect-free `.pure.js` (e.g. a glTF exporter extension) tree-shakes away,
+ * while importing + calling its `Register*` function retains the code.
+ * @type {Record<string, TestCase[]>}
+ */
+const TEST_CASES_BY_PACKAGE = {
+    core: CORE_TEST_CASES,
+    gui: [
+        {
+            name: "gui-root-pure-barrel-bare",
+            entryCode: `import "${PKG_DIST}/pure.js";\n`,
+            maxBundleSizeBytes: 500,
+            description: "Bare import of the GUI pure barrel, including Core dependencies, should produce a near-empty bundle",
+        },
+        {
+            name: "gui-advanced-dynamic-texture-bare",
+            entryCode: `import "${PKG_DIST}/2D/advancedDynamicTexture.js";\n`,
+            maxBundleSizeBytes: 500,
+            description: "Bare import of AdvancedDynamicTexture, including Core dependencies, should produce a near-empty bundle",
+        },
+        {
+            name: "gui-advanced-dynamic-texture-named",
+            entryCode: `import { AdvancedDynamicTexture } from "${PKG_DIST}/2D/advancedDynamicTexture.js";\nconsole.log(AdvancedDynamicTexture);\n`,
+            maxBundleSizeBytes: Infinity,
+            minBundleSizeBytes: 100,
+            description: "Named import of AdvancedDynamicTexture should retain the class (sanity check)",
+        },
+    ],
+    loaders: [
+        {
+            name: "loaders-gltf1-pure-barrel-bare",
+            entryCode: `import "${PKG_DIST}/glTF/1.0/pure.js";\n`,
+            maxBundleSizeBytes: 500,
+            description: "Bare import of the glTF 1.0 pure barrel should produce a near-empty bundle",
+        },
+        {
+            name: "loaders-gltf1-loader-register",
+            entryCode: `import { RegisterGLTF1Loader } from "${PKG_DIST}/glTF/1.0/glTFLoader.pure.js";\nRegisterGLTF1Loader();\n`,
+            maxBundleSizeBytes: Infinity,
+            minBundleSizeBytes: 100,
+            description: "Import + call of the glTF 1.0 loader registration function should retain its implementation",
+        },
+        {
+            name: "loaders-gltf1-extensions-register",
+            entryCode: `import { RegisterGLTFBinaryExtension } from "${PKG_DIST}/glTF/1.0/glTFBinaryExtension.pure.js";\nimport { RegisterGLTFMaterialsCommonExtension } from "${PKG_DIST}/glTF/1.0/glTFMaterialsCommonExtension.pure.js";\nRegisterGLTFBinaryExtension();\nRegisterGLTFMaterialsCommonExtension();\n`,
+            maxBundleSizeBytes: Infinity,
+            minBundleSizeBytes: 100,
+            description: "Import + call of the glTF 1.0 extension registration functions should retain their implementations",
+        },
+    ],
+    serializers: [
+        {
+            name: "serializers-extension-pure-bare",
+            entryCode: `import "${SERIALIZERS_DIST}/glTF/2.0/Extensions/EXT_lights_area.pure.js";\n`,
+            maxBundleSizeBytes: 500,
+            description: "Bare import of an unused glTF exporter extension (.pure) should tree-shake to a near-empty bundle",
+        },
+        {
+            name: "serializers-extension-pure-register",
+            entryCode: `import { RegisterEXT_lights_area } from "${SERIALIZERS_DIST}/glTF/2.0/Extensions/EXT_lights_area.pure.js";\nRegisterEXT_lights_area();\n`,
+            maxBundleSizeBytes: Infinity,
+            minBundleSizeBytes: 100,
+            description: "Import + call of the extension Register function should bundle (sanity check)",
+        },
+        {
+            name: "serializers-extensions-pure-barrel-bare",
+            entryCode: `import "${SERIALIZERS_DIST}/glTF/2.0/Extensions/pure.js";\n`,
+            maxBundleSizeBytes: 500,
+            description: "Bare import of the Extensions/pure barrel should tree-shake to a near-empty bundle",
+        },
+    ],
+};
+
+/** @type {TestCase[]} */
+const TEST_CASES = TEST_CASES_BY_PACKAGE[PACKAGE] ?? [];
 
 // ---------------------------------------------------------------------------
 // Rollup test
@@ -213,33 +363,28 @@ async function testWithRollup(testCase) {
     try {
         const bundle = await rollup({
             input: entryPath,
-            // Treat everything outside the entry and core dist as external
+            plugins: [
+                {
+                    name: "resolve-core-package",
+                    resolveId: resolveCoreImport,
+                },
+            ],
+            // GUI bundles Core too so its pure surface is verified across package boundaries.
             external: (id) => {
                 if (id === entryPath) {
                     return false;
                 }
-                if (id.startsWith(CORE_DIST)) {
+                if (resolveCoreImport(id) !== null) {
+                    return false;
+                }
+                if (getBundledModuleSideEffects(id) !== null) {
                     return false;
                 }
                 return true;
             },
             treeshake: {
                 moduleSideEffects: (id) => {
-                    // Mirror what package.json sideEffects says:
-                    // Everything in core has side effects EXCEPT ThinMaths, .pure files, and pure barrels
-                    if (id.includes("/Maths/ThinMaths/")) {
-                        return false;
-                    }
-                    if (id.endsWith(".pure.js")) {
-                        return false;
-                    }
-                    if (id.endsWith("/pure.js")) {
-                        return false;
-                    }
-                    if (id.endsWith(".functions.js")) {
-                        return false;
-                    }
-                    return true;
+                    return getBundledModuleSideEffects(id) ?? true;
                 },
             },
             logLevel: "silent",
@@ -254,7 +399,8 @@ async function testWithRollup(testCase) {
         const size = fileSize(outPath);
         const content = readFileSync(outPath, "utf-8").trim();
         const minSize = testCase.minBundleSizeBytes ?? 0;
-        const passed = size >= minSize && size <= testCase.maxBundleSizeBytes;
+        const forbiddenString = testCase.forbiddenStrings?.find((value) => content.includes(value));
+        const passed = size >= minSize && size <= testCase.maxBundleSizeBytes && forbiddenString === undefined;
 
         return {
             bundler: "rollup",
@@ -263,6 +409,7 @@ async function testWithRollup(testCase) {
             size,
             minSize,
             maxSize: testCase.maxBundleSizeBytes,
+            error: forbiddenString ? `Bundle contains forbidden string "${forbiddenString}"` : undefined,
             contentPreview: content.substring(0, 200),
         };
     } catch (err) {
@@ -307,23 +454,15 @@ async function testWithWebpack(testCase) {
                     core: CORE_DIST,
                 },
             },
-            // Tell webpack that ThinMaths files, .pure files, and pure barrels have no side effects
+            // Mirror the package manifests, including Core when testing GUI.
             module: {
                 rules: [
                     {
-                        test: /Maths[\\/]ThinMaths/,
-                        sideEffects: false,
+                        test: (resource) => getBundledModuleSideEffects(resource) === true,
+                        sideEffects: true,
                     },
                     {
-                        test: /\.pure\.js$/,
-                        sideEffects: false,
-                    },
-                    {
-                        test: /[\\/]pure\.js$/,
-                        sideEffects: false,
-                    },
-                    {
-                        test: /\.functions\.js$/,
+                        test: (resource) => getBundledModuleSideEffects(resource) === false,
                         sideEffects: false,
                     },
                 ],
@@ -361,7 +500,8 @@ async function testWithWebpack(testCase) {
             const size = fileSize(bundlePath);
             const content = size > 0 ? readFileSync(bundlePath, "utf-8").trim() : "";
             const minSize = testCase.minBundleSizeBytes ?? 0;
-            const passed = size >= minSize && size <= testCase.maxBundleSizeBytes;
+            const forbiddenString = testCase.forbiddenStrings?.find((value) => content.includes(value));
+            const passed = size >= minSize && size <= testCase.maxBundleSizeBytes && forbiddenString === undefined;
 
             resolvePromise({
                 bundler: "webpack",
@@ -370,6 +510,7 @@ async function testWithWebpack(testCase) {
                 size,
                 minSize,
                 maxSize: testCase.maxBundleSizeBytes,
+                error: forbiddenString ? `Bundle contains forbidden string "${forbiddenString}"` : undefined,
                 contentPreview: content.substring(0, 200),
             });
         });
@@ -383,14 +524,38 @@ async function testWithWebpack(testCase) {
 async function main() {
     console.log("\n=== Tree-Shaking Bundle Smoke Tests ===\n");
 
-    // Check that core is compiled
+    // `--all-packages`: re-run this script once per supported package and aggregate.
+    if (process.argv.includes("--all-packages")) {
+        const forwarded = process.argv.slice(2).filter((a) => a !== "--all-packages" && a !== "--package" && !a.startsWith("--package="));
+        let failed = 0;
+        for (const pkg of SUPPORTED_PACKAGES) {
+            const result = spawnSync(process.execPath, [__filename, ...forwarded, ...packageArgs(pkg)], { stdio: "inherit" });
+            if (result.status !== 0) {
+                failed++;
+            }
+        }
+        process.exit(failed > 0 ? 1 : 0);
+    }
+
+    if (TEST_CASES.length === 0) {
+        console.log(`No bundle smoke tests defined for ${PACKAGE}; skipping.\n`);
+        return;
+    }
+
+    // Check that the package under test is compiled. Core is required (it always
+    // builds before this stage); a missing secondary-package dist is skipped
+    // gracefully so the check never blocks on an unbuilt optional package.
     try {
-        statSync(join(CORE_DIST, "Maths/ThinMaths/index.js"));
+        statSync(PKG_DIST);
     } catch {
-        const msg = "packages/dev/core/dist/ not found. Run `npm run build:source` first.";
-        console.error(`ERROR: ${msg}`);
-        adoError(msg);
-        process.exit(1);
+        const msg = `packages/dev/${PACKAGE}/dist/ not found. Run \`npm run build:source\` first.`;
+        if (PACKAGE === "core") {
+            console.error(`ERROR: ${msg}`);
+            adoError(msg);
+            process.exit(1);
+        }
+        console.log(`${msg} Skipping ${PACKAGE} smoke tests.\n`);
+        return;
     }
 
     ensureDir(TMP_DIR);

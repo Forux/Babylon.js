@@ -8,6 +8,7 @@ import { ParseFlowGraphAsync } from "core/FlowGraph";
 import { InteractivityGraphToFlowGraphParser } from "loaders/glTF/2.0/Extensions/KHR_interactivity/interactivityGraphParser";
 import { GetPathToObjectConverter } from "loaders/glTF/2.0/Extensions/objectModelMapping";
 import { IKHRInteractivity_Declaration, IKHRInteractivity_Graph, IKHRInteractivity_Node, IKHRInteractivity_Type, IKHRInteractivity_Variable } from "babylonjs-gltf2interface";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 describe("Flow Nodes", () => {
     let engine;
@@ -69,6 +70,9 @@ describe("Flow Nodes", () => {
 
     afterEach(() => {
         clearInterval(renderInterval);
+        scene.dispose();
+        engine.dispose();
+        vi.useRealTimers();
     });
 
     test("flow/sequence with proper IDs", async () => {
@@ -830,6 +834,9 @@ describe("Flow Nodes", () => {
     });
 
     test("variable/interpolate with float - colliding, cancel 1st", async () => {
+        clearInterval(renderInterval);
+        vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+        renderInterval = setInterval(() => scene.render(), 16);
         // linear interpolation from 1 to 5 in 1 second
         await generateSimpleNodeGraph(
             [{ op: "variable/interpolate" }, { op: "flow/log", extension: "BABYLON" }, { op: "variable/get" }, { op: "flow/sequence" }, { op: "flow/setDelay" }],
@@ -941,8 +948,7 @@ describe("Flow Nodes", () => {
             [{ type: 0, value: [1] }]
         );
 
-        // wait 1 second
-        await new Promise((resolve) => setTimeout(resolve, 1000 + 200));
+        await vi.advanceTimersByTimeAsync(1300);
         // only one time, and ONLY with 3! not with 5
         expect(log).toHaveBeenCalledTimes(1);
         expect(log).toHaveBeenCalledWith(3);
@@ -1042,6 +1048,98 @@ describe("Flow Nodes", () => {
         // check that the calls interpolation worked, i.e. the vector x is between 0 and 1
         expect(calls.every((v) => v.x >= 0 && v.x <= 1)).toBe(true);
         log.mockImplementation(() => {});
+    });
+
+    test.each([
+        ["p1.x below zero", [-0.01, 0], [1, 1]],
+        ["p1.x above one", [1.01, 0], [1, 1]],
+        ["p2.x below zero", [0, 0], [-0.01, 1]],
+        ["p2.x above one", [0, 0], [1.01, 1]],
+        ["p1.y infinite", [0, Infinity], [1, 1]],
+        ["p2.y negative infinite", [0, 0], [1, -Infinity]],
+    ])("variable/interpolate activates err for invalid CSS control points: %s", async (_name, p1, p2) => {
+        await generateSimpleNodeGraph(
+            [{ op: "variable/interpolate" }, { op: "flow/log", extension: "BABYLON" }],
+            [
+                {
+                    declaration: 0,
+                    configuration: {
+                        variable: { value: [0] },
+                        useSlerp: { value: [false] },
+                    },
+                    values: {
+                        value: { type: 0, value: [1] },
+                        duration: { type: 0, value: [1] },
+                        p1: { type: 1, value: p1 },
+                        p2: { type: 1, value: p2 },
+                    },
+                    flows: {
+                        err: { node: 1, socket: "in" },
+                        out: { node: 2, socket: "in" },
+                    },
+                },
+                {
+                    declaration: 1,
+                    values: {
+                        message: { type: 0, value: [1] },
+                    },
+                },
+                {
+                    declaration: 1,
+                    values: {
+                        message: { type: 0, value: [2] },
+                    },
+                },
+            ],
+            [{ signature: "float" }, { signature: "float2" }],
+            [{ type: 0, value: [0] }]
+        );
+
+        expect(log.mock.calls.map((call) => call[0])).toEqual([1]);
+    });
+
+    test.each([
+        ["inclusive X boundaries", [0, 0], [1, 1]],
+        ["finite Y overshoot", [0.25, -2], [0.75, 3]],
+    ])("variable/interpolate accepts valid CSS control points: %s", async (_name, p1, p2) => {
+        await generateSimpleNodeGraph(
+            [{ op: "variable/interpolate" }, { op: "flow/log", extension: "BABYLON" }],
+            [
+                {
+                    declaration: 0,
+                    configuration: {
+                        variable: { value: [0] },
+                        useSlerp: { value: [false] },
+                    },
+                    values: {
+                        value: { type: 0, value: [1] },
+                        duration: { type: 0, value: [1] },
+                        p1: { type: 1, value: p1 },
+                        p2: { type: 1, value: p2 },
+                    },
+                    flows: {
+                        err: { node: 1, socket: "in" },
+                        out: { node: 2, socket: "in" },
+                    },
+                },
+                {
+                    declaration: 1,
+                    values: {
+                        message: { type: 0, value: [1] },
+                    },
+                },
+                {
+                    declaration: 1,
+                    values: {
+                        message: { type: 0, value: [2] },
+                    },
+                },
+            ],
+            [{ signature: "float" }, { signature: "float2" }],
+            [{ type: 0, value: [0] }]
+        );
+
+        expect(log.mock.calls.map((call) => call[0])).toEqual([2]);
     });
 
     // now we have variable get/set we can test while loop
@@ -1770,7 +1868,7 @@ describe("Flow Nodes", () => {
                     declaration: 0,
                     configuration: {
                         message: {
-                            value: ["Hello World {a}, this is a test {b}"],
+                            value: ["Hello {{World}} {a}, this is a test {b}; again {a}"],
                         },
                     },
                     values: {
@@ -1789,6 +1887,6 @@ describe("Flow Nodes", () => {
         );
         // expect log to be called 1 time with the message
         expect(log).toHaveBeenCalledTimes(1);
-        expect(log).toHaveBeenCalledWith("Hello World 1, this is a test {X: 2 Y: 3}");
+        expect(log).toHaveBeenCalledWith("Hello {World} 1, this is a test {X: 2 Y: 3}; again 1");
     });
 });

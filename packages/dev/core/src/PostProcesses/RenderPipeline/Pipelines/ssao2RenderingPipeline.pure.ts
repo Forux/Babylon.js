@@ -23,6 +23,8 @@ import { type ISize } from "../../../Maths/math.size";
 import { ThinSSAO2BlurPostProcess } from "../../thinSSAO2BlurPostProcess";
 import { ThinSSAO2CombinePostProcess } from "../../thinSSAO2CombinePostProcess";
 import { RegisterClass } from "../../../Misc/typeStore";
+import { RegisterPostProcessRenderPipelineManagerSceneComponent } from "../../../PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent.pure";
+import { PostProcessRenderPipelineManager } from "../../../PostProcesses/RenderPipeline/postProcessRenderPipelineManager";
 import { RegisterPrePassRendererSceneComponent } from "../../../Rendering/prePassRendererSceneComponent.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "../../../Rendering/geometryBufferRendererSceneComponent.pure";
 
@@ -301,6 +303,7 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
      * @returns True if all the post processes in the pipeline are ready
      */
     public isReady() {
+        this._syncNormalsInWorldSpace();
         return this._thinSSAORenderingPipeline.isReady();
     }
 
@@ -365,18 +368,14 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
             if (!this._forcedGeometryBuffer) {
                 scene.enableGeometryBufferRenderer();
             }
-            if (scene.geometryBufferRenderer?.generateNormalsInWorldSpace) {
-                Logger.Error("SSAO2RenderingPipeline does not support generateNormalsInWorldSpace=true for the geometry buffer renderer!");
-            }
         } else {
             scene.enablePrePassRenderer();
-            if (scene.prePassRenderer?.generateNormalsInWorldSpace) {
-                Logger.Error("SSAO2RenderingPipeline does not support generateNormalsInWorldSpace=true for the prepass renderer!");
-            }
         }
+        this._syncNormalsInWorldSpace();
 
         this._originalColorPostProcess = new PassPostProcess("SSAOOriginalSceneColor", 1.0, null, Texture.BILINEAR_SAMPLINGMODE, scene.getEngine(), undefined, this._textureType);
         this._originalColorPostProcess.onBeforeRenderObservable.add(() => {
+            this._syncNormalsInWorldSpace();
             const camera = this._scene.activeCamera;
             this._thinSSAORenderingPipeline._ssaoPostProcess.camera = camera;
             if (camera && this._currentCameraMode !== camera.mode) {
@@ -487,6 +486,12 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
     }
 
     // Private Methods
+
+    private _syncNormalsInWorldSpace(): void {
+        const renderer = this._forceGeometryBuffer ? this._geometryBufferRenderer : this._prePassRenderer;
+        const normalsInWorldSpace = !!renderer?.generateNormalsInWorldSpace;
+        this._thinSSAORenderingPipeline._ssaoPostProcess.normalsInWorldSpace = normalsInWorldSpace;
+    }
 
     /** @internal */
     public override _rebuild() {
@@ -635,6 +640,12 @@ export function RegisterSsao2RenderingPipeline(): void {
         return;
     }
     _Registered = true;
+
+    // Eagerly register the Scene.postProcessRenderPipelineManager getter (and inject its concrete class).
+    // The base PostProcessRenderPipeline constructor also registers it, but consumers may access the manager
+    // (e.g. to subscribe to its observables) before constructing the SSAO2 pipeline, so register it as soon as
+    // the SSAO2 module is imported. Idempotent.
+    RegisterPostProcessRenderPipelineManagerSceneComponent(PostProcessRenderPipelineManager);
 
     SSAO2RenderingPipeline.Parse = SSAO2RenderingPipelineParse;
 

@@ -6,7 +6,7 @@ import { FlowGraphBlock, type IFlowGraphBlockConfiguration } from "core/FlowGrap
 import { type FlowGraphContext } from "core/FlowGraph/flowGraphContext";
 import { type FlowGraphDataConnection } from "core/FlowGraph/flowGraphDataConnection.pure";
 import { type FlowGraphTypes, getRichTypeByAnimationType, getRichTypeByFlowGraphType, RichTypeAny, RichTypeNumber, RichTypeString } from "core/FlowGraph/flowGraphRichTypes.pure";
-import { Animation } from "core/Animations/animation.pure";
+import { type Animation, AnimationCreateAnimation } from "core/Animations/animation.pure";
 import { FlowGraphBlockNames } from "../../flowGraphBlockNames";
 import { RegisterClass } from "core/Misc/typeStore";
 
@@ -142,16 +142,16 @@ export class FlowGraphInterpolationBlock<T> extends FlowGraphBlock {
         const type = this.initialValue.richType;
         const keys: { frame: number; value: T }[] = [];
         // add initial value
-        const currentValue = this.initialValue.getValue(context) || type.defaultValue;
+        const currentValue = this.initialValue.getValue(context) ?? type.defaultValue;
         keys.push({ frame: 0, value: currentValue });
         const numberOfKeyFrames = this.config?.numberOfKeyFrames ?? 1;
         for (let i = 1; i < numberOfKeyFrames + 1; i++) {
             const duration = this.keyFrames[i].duration?.getValue(context);
             let value = this.keyFrames[i].value?.getValue(context);
             if (i === numberOfKeyFrames - 1) {
-                value = value || type.defaultValue;
+                value = value ?? type.defaultValue;
             }
-            if (duration !== undefined && value) {
+            if (duration !== undefined && value !== undefined && value !== null) {
                 // convert duration to frames, based on 60 fps
                 keys.push({ frame: duration * 60, value });
             }
@@ -161,12 +161,12 @@ export class FlowGraphInterpolationBlock<T> extends FlowGraphBlock {
             return customBuildAnimation(null, null, context)(keys, 60, type.animationType, easingFunction);
         }
         if (typeof propertyName === "string") {
-            const animation = Animation.CreateAnimation(propertyName, type.animationType, 60, easingFunction);
+            const animation = AnimationCreateAnimation(propertyName, type.animationType, 60, easingFunction);
             animation.setKeys(keys);
             return [animation];
         } else {
             const animations = propertyName.map((name) => {
-                const animation = Animation.CreateAnimation(name, type.animationType, 60, easingFunction);
+                const animation = AnimationCreateAnimation(name, type.animationType, 60, easingFunction);
                 animation.setKeys(keys);
                 return animation;
             });

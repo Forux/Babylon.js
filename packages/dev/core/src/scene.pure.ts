@@ -84,6 +84,7 @@ import { type SubMesh } from "./Meshes/subMesh.pure";
 import { type Node } from "./node";
 import { type Animation } from "./Animations/animation.pure";
 import { type Animatable } from "./Animations/animatable.core";
+import { type IRuntimeAnimationWrite } from "./Animations/runtimeAnimation";
 import { type Texture } from "./Materials/Textures/texture.pure";
 import { PointerPickingConfiguration } from "./Inputs/pointerPickingConfiguration";
 import { Logger } from "./Misc/logger";
@@ -250,6 +251,23 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /** @internal */
     public _blockEntityCollection = false;
+
+    /**
+     * Executes a synchronous action without allowing it to weaken an existing entity-collection block.
+     * @param blockEntityCollection whether the action requires entity collection to be blocked
+     * @param action the action to execute
+     * @returns the action result
+     * @internal
+     */
+    public _executeWithBlockedEntityCollection<T>(blockEntityCollection: boolean, action: () => T): T {
+        const previousBlockEntityCollection = this._blockEntityCollection;
+        this._blockEntityCollection = previousBlockEntityCollection || blockEntityCollection;
+        try {
+            return action();
+        } finally {
+            this._blockEntityCollection = previousBlockEntityCollection;
+        }
+    }
 
     /**
      * Gets or sets a boolean that indicates if the scene must clear the render buffer before rendering a frame
@@ -1435,10 +1453,36 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return !!this.prePassRenderer && this.prePassRenderer.defaultRT.enabled;
     }
 
+    private _needsPreviousWorldMatrices = false;
+    private _manualPreviousWorldMatrices = false;
+    private readonly _previousWorldMatricesOwners = new Set<object>();
+
     /**
-     * Flag indicating if we need to store previous matrices when rendering
+     * Flag indicating if we need to store previous matrices when rendering.
+     * Setting it directly controls the manual requirement; renderers can independently request previous matrices.
      */
-    public needsPreviousWorldMatrices = false;
+    public get needsPreviousWorldMatrices(): boolean {
+        return this._needsPreviousWorldMatrices;
+    }
+
+    public set needsPreviousWorldMatrices(value: boolean) {
+        this._manualPreviousWorldMatrices = value;
+        this._needsPreviousWorldMatrices = value || this._previousWorldMatricesOwners.size > 0;
+    }
+
+    /**
+     * @internal
+     * @param owner The renderer or frame graph requesting previous world matrices
+     * @param required Whether that owner still needs previous world matrices
+     */
+    public _setPreviousWorldMatricesRequired(owner: object, required: boolean): void {
+        if (required) {
+            this._previousWorldMatricesOwners.add(owner);
+        } else {
+            this._previousWorldMatricesOwners.delete(owner);
+        }
+        this._needsPreviousWorldMatrices = this._manualPreviousWorldMatrices || this._previousWorldMatricesOwners.size > 0;
+    }
 
     // Lights
     private _shadowsEnabled = true;
@@ -1744,6 +1788,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     private _renderId = 0;
     private _frameId = 0;
+    private _renderingMeshEvaluationDepth = 0;
     private _executeWhenReadyTimeoutId: Nullable<ReturnType<typeof setTimeout>> = null;
     /** @internal */
     public _intermediateRendering = false;
@@ -1755,10 +1800,18 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /** @internal */
     public _toBeDisposed = new Array<Nullable<IDisposable>>(256);
     private _activeRequests = new Array<IFileRequest>();
+    private _delayedFileRequests: Nullable<Map<string, Promise<string | ArrayBuffer>>> = null;
 
     /** @internal */
     public _pendingData = [] as any[];
     private _isDisposed = false;
+    /**
+     * @internal
+     * Set to true once scene disposal has begun (it stays true afterwards). Used so that resources released during
+     * teardown (e.g. mesh effects) are freed immediately instead of being deferred to the next frame, which may never
+     * happen once rendering stops.
+     */
+    public _isDisposing = false;
     private _isReadyChecks: { isReady(): boolean }[] = [];
 
     /**
@@ -1786,6 +1839,20 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /** @internal */
     public _activeAnimatables = new Array<Animatable>();
+    /**
+     * @internal
+     * The writes of the runtime animations since the last animation step's bindings were processed - between steps
+     * and in the current or last step - in the order they were made: the first _animationWriteCount entries, the rest
+     * being reused. What the animations wrote, kept whatever became of them since, for as long as the bindings they
+     * registered are pending or just processed.
+     */
+    public _animationWrites = new Array<IRuntimeAnimationWrite>();
+    /** @internal How many of _animationWrites are in use. */
+    public _animationWriteCount = 0;
+    /** @internal How many of them, at the front, the last animation step's bindings processed; the next step lets them go. */
+    public _animationStepWriteCount = 0;
+    /** @internal Whether the current or last animation step evaluated the active animatables, which none does while animations are disabled. */
+    public _animationStepEvaluated = false;
 
     private _transformMatrix = Matrix.Zero();
     private _sceneUbo: UniformBuffer;
@@ -4560,6 +4627,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return this._intermediateRendering;
     }
 
+    /** @internal */
+    public _isInRenderingMeshEvaluation(): boolean {
+        return this._renderingMeshEvaluationDepth > 0;
+    }
+
     /**
      * Lambda returning the list of potentially active meshes.
      */
@@ -5394,6 +5466,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         this.onBeforeRenderObservable.notifyObservers(this);
 
+        this._renderingMeshEvaluationDepth++;
+        try {
+            this._renderWithFrameGraphAfterBeforeRender(forceUpdateWorldMatrix);
+        } finally {
+            this._renderingMeshEvaluationDepth--;
+        }
+    }
+
+    private _renderWithFrameGraphAfterBeforeRender(forceUpdateWorldMatrix: boolean): void {
         // Customs render targets
         this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
 
@@ -5541,6 +5622,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
+        const renderingMeshEvaluationDepth = this._renderingMeshEvaluationDepth;
+        try {
+            this._renderFrame(updateCameras, ignoreAnimations);
+        } finally {
+            this._renderingMeshEvaluationDepth = renderingMeshEvaluationDepth;
+        }
+    }
+
+    private _renderFrame(updateCameras: boolean, ignoreAnimations: boolean): void {
         if (this.onReadyObservable.hasObservers() && this._executeWhenReadyTimeoutId === null) {
             this._checkIsReady();
         }
@@ -5612,11 +5702,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (this.customRenderFunction) {
             this._renderId++;
             this._engine.currentRenderPassId = Constants.RENDERPASS_MAIN;
+            this._renderingMeshEvaluationDepth++;
 
             this.customRenderFunction(updateCameras, ignoreAnimations);
         } else {
             // Before render
             this.onBeforeRenderObservable.notifyObservers(this);
+            this._renderingMeshEvaluationDepth++;
 
             // Customs render targets
             this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
@@ -5668,6 +5760,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._processSubCameras(this.activeCamera, !!this.activeCamera.outputRenderTarget);
             }
         }
+
+        this._inputManager._updateMeshUnderPointer();
 
         // Intersection checks
         this._checkIntersections();
@@ -5736,6 +5830,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
+        this._isDisposing = true;
+
         this.beforeRender = null;
         this.afterRender = null;
         this.metadata = null;
@@ -5795,6 +5891,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._renderTargets.dispose();
         this._materialsRenderTargets.dispose();
         this._registeredForLateAnimationBindings.dispose();
+        this._animationWrites.length = 0;
+        this._animationWriteCount = 0;
+        this._animationStepWriteCount = 0;
         this._meshesForIntersections.dispose();
         this._toBeDisposed.length = 0;
 
@@ -6464,6 +6563,46 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 onOpened
             );
         });
+    }
+
+    /**
+     * Loads a delay-loading file (e.g. a `.babylonbinarymeshdata` geometry file), coalescing concurrent
+     * requests for the same url so the file is only fetched once even when many meshes or geometries share it.
+     * The same loaded data is resolved to every caller that requested it while the request was in flight.
+     * @param url defines the url of the file to load
+     * @param useArrayBuffer defines whether the file must be loaded as an ArrayBuffer (binary) or a string
+     * @param useOfflineSupport defines whether the offline provider should be used when available
+     * @returns a promise that resolves with the loaded data (shared across coalesced callers)
+     * @internal
+     */
+    public async _loadDelayedFileAsync(url: string, useArrayBuffer: boolean, useOfflineSupport: boolean): Promise<string | ArrayBuffer> {
+        if (!this._delayedFileRequests) {
+            this._delayedFileRequests = new Map<string, Promise<string | ArrayBuffer>>();
+        }
+
+        // The same url can be requested both as binary and as string, so the cache key must include the data type.
+        const key = `${url}|${useArrayBuffer ? "binary" : "string"}`;
+
+        let request = this._delayedFileRequests.get(key);
+        if (!request) {
+            // Branch on the literal type so the correct _loadFileAsync overload is selected without an unsafe cast.
+            request = useArrayBuffer ? this._loadFileAsync(url, undefined, useOfflineSupport, true) : this._loadFileAsync(url, undefined, useOfflineSupport, false);
+
+            // Only coalesce while the request is in flight: remove it once settled so later loads can re-fetch.
+            const requestToClear = request;
+            void (async () => {
+                try {
+                    await requestToClear;
+                } catch {
+                    // The failure is surfaced to the awaiting callers; here we only need to clear the in-flight entry.
+                }
+                this._delayedFileRequests?.delete(key);
+            })();
+
+            this._delayedFileRequests.set(key, request);
+        }
+
+        return await request;
     }
 
     /**

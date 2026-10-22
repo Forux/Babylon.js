@@ -1,11 +1,11 @@
 import { Constants } from "../../Engines/constants";
 import { type AbstractEngine } from "../../Engines/abstractEngine";
 import { type Scene } from "../../scene";
-import { Vector4 } from "../../Maths/math.vector";
-import { PostProcess, type PostProcessOptions } from "../../PostProcesses/postProcess";
+import { Vector4 } from "../../Maths/math.vector.pure";
+import { PostProcess, type PostProcessOptions } from "../../PostProcesses/postProcess.pure";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
-import { GeometryBufferRenderer } from "../../Rendering/geometryBufferRenderer";
-import { ProceduralTexture, type IProceduralTextureCreationOptions } from "core/Materials/Textures/Procedurals/proceduralTexture";
+import { GeometryBufferRenderer } from "../../Rendering/geometryBufferRenderer.pure";
+import { ProceduralTexture, type IProceduralTextureCreationOptions } from "core/Materials/Textures/Procedurals/proceduralTexture.pure";
 import { type IblShadowsRenderPipeline } from "./iblShadowsRenderPipeline";
 import { type EventState } from "../../Misc/observable";
 import { type Nullable } from "../../types";
@@ -22,10 +22,24 @@ export class _IblShadowsSpatialBlurPass {
     private _worldScale: number = 1.0;
     private _blurParameters: Vector4 = new Vector4(0.0, 0.0, 0.0, 0.0);
 
+    private _enabled: boolean = true;
+
     /**
      * Is the effect enabled
      */
-    public enabled: boolean = true;
+    public get enabled(): boolean {
+        return this._enabled;
+    }
+
+    public set enabled(value: boolean) {
+        this._enabled = value;
+        // _render() already gates on `enabled`, but also disable the underlying ProceduralTexture
+        // directly so it can't be rendered through any other path (e.g. Babylon's generic
+        // per-frame ProceduralTexture refresh loop) while the pass is toggled off.
+        if (this._outputTexture) {
+            this._outputTexture.isEnabled = value;
+        }
+    }
 
     /**
      * Returns the output texture of the pass.

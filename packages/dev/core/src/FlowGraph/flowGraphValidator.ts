@@ -2,7 +2,7 @@ import { type FlowGraph } from "./flowGraph";
 import { type FlowGraphBlock } from "./flowGraphBlock";
 import { FlowGraphExecutionBlock } from "./flowGraphExecutionBlock";
 import { type FlowGraphDataConnection } from "./flowGraphDataConnection";
-import { FlowGraphTypes } from "./flowGraphRichTypes";
+import { FlowGraphTypes } from "./flowGraphRichTypes.pure";
 import { FlowGraphEventBlock } from "./flowGraphEventBlock";
 import { type FlowGraphEventType } from "./flowGraphEventType";
 
@@ -326,11 +326,6 @@ function _DetectDataCycles(allBlocks: FlowGraphBlock[], addIssue: (issue: IFlowG
 
     for (const block of allBlocks) {
         color.set(block.uniqueId, white);
-    }
-
-    const blockMap = new Map<string, FlowGraphBlock>();
-    for (const block of allBlocks) {
-        blockMap.set(block.uniqueId, block);
     }
 
     const reportedCycleBlocks = new Set<string>();

@@ -1,7 +1,7 @@
 import { RandomGUID } from "../Misc/guid";
 import { FlowGraphConnectionType } from "./flowGraphConnection";
 import { type FlowGraphContext } from "./flowGraphContext";
-import { FlowGraphDataConnection } from "./flowGraphDataConnection";
+import { FlowGraphDataConnection } from "./flowGraphDataConnection.pure";
 import { type RichType } from "./flowGraphRichTypes";
 import { type ISerializedFlowGraphBlock, type IObjectAccessor } from "./typeDefinitions";
 import { defaultValueSerializationFunction } from "./serialization";
@@ -151,6 +151,9 @@ export class FlowGraphBlock {
      */
     public serialize(serializationObject: any = {}, _valueSerializeFunction: (key: string, value: any, serializationObject: any) => any = defaultValueSerializationFunction) {
         serializationObject.uniqueId = this.uniqueId;
+        if (this.metadata !== undefined) {
+            serializationObject.metadata = this.metadata;
+        }
         serializationObject.config = {};
         if (this.config) {
             const config = this.config;

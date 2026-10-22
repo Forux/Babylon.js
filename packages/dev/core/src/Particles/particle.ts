@@ -1,6 +1,6 @@
 import { type Nullable } from "../types";
-import { Vector2, Vector3, TmpVectors, Vector4 } from "../Maths/math.vector";
-import { Color4 } from "../Maths/math.color";
+import { Vector2, Vector3, TmpVectors, Vector4 } from "../Maths/math.vector.pure";
+import { Color4 } from "../Maths/math.color.pure";
 import { type SubEmitter } from "./subEmitter";
 import { type ColorGradient, type FactorGradient } from "../Misc/gradients";
 
@@ -269,8 +269,9 @@ export class Particle {
     /** @internal */
     public _inheritParticleInfoToSubEmitters() {
         if (this._properties.attachedSubEmitters && this._properties.attachedSubEmitters.length > 0) {
-            for (const subEmitter of this._properties.attachedSubEmitters) {
-                this._inheritParticleInfoToSubEmitter(subEmitter);
+            const attachedSubEmitters = this._properties.attachedSubEmitters;
+            for (let index = 0; index < attachedSubEmitters.length; index++) {
+                this._inheritParticleInfoToSubEmitter(attachedSubEmitters[index]);
             }
         }
     }

@@ -921,7 +921,12 @@ export class SolidParser {
 
                 if (!this._materialNameFromObj) {
                     // Create a material with point cloud on
-                    newMaterial = new StandardMaterial(Geometry.RandomId(), scene);
+                    newMaterial = scene._executeWithBlockedEntityCollection(!!assetContainer, () => {
+                        newMaterial = new StandardMaterial(Geometry.RandomId(), scene);
+                        newMaterial._parentContainer = assetContainer;
+                        assetContainer?.materials.push(newMaterial);
+                        return newMaterial;
+                    });
 
                     newMaterial.pointsCloud = true;
 
@@ -969,10 +974,12 @@ export class SolidParser {
             this._handledMesh = this._meshesFromObj[j];
             //Create a Mesh with the name of the obj mesh
 
-            scene._blockEntityCollection = !!assetContainer;
-            const babylonMesh = new Mesh(this._meshesFromObj[j].name, scene);
-            babylonMesh._parentContainer = assetContainer;
-            scene._blockEntityCollection = false;
+            const babylonMesh = scene._executeWithBlockedEntityCollection(!!assetContainer, () => {
+                const mesh = new Mesh(this._meshesFromObj[j].name, scene);
+                mesh._parentContainer = assetContainer;
+                assetContainer?.meshes.push(mesh);
+                return mesh;
+            });
             this._handledMesh._babylonMesh = babylonMesh;
             // If this is a group mesh, it should have an object mesh as a parent. So look for the first object mesh that appears before it.
             if (!this._handledMesh.isObject) {
@@ -1003,7 +1010,8 @@ export class SolidParser {
             //Set the data for the babylonMesh
             vertexData.indices = this._handledMesh.indices;
             vertexData.positions = this._handledMesh.positions;
-            if (this._loadingOptions.computeNormals || !this._handledMesh.normals) {
+            // Empty arrays are truthy; binding a zero-length buffer causes "Vertex buffer is not big enough for the draw call".
+            if (this._loadingOptions.computeNormals || !this._handledMesh.normals?.length) {
                 // Compute normals if requested or if normals are not defined
                 const normals: Array<number> = new Array<number>();
                 VertexData.ComputeNormals(this._handledMesh.positions, this._handledMesh.indices, normals);
@@ -1011,14 +1019,18 @@ export class SolidParser {
             } else {
                 vertexData.normals = this._handledMesh.normals;
             }
-            if (this._handledMesh.uvs) {
+            if (this._handledMesh.uvs?.length) {
                 vertexData.uvs = this._handledMesh.uvs;
             }
-            if (this._handledMesh.colors) {
+            if (this._handledMesh.colors?.length) {
                 vertexData.colors = this._handledMesh.colors;
             }
             //Set the data from the VertexBuffer to the current Mesh
-            vertexData.applyToMesh(babylonMesh);
+            scene._executeWithBlockedEntityCollection(!!assetContainer, () => {
+                vertexData.applyToMesh(babylonMesh);
+                babylonMesh.geometry!._parentContainer = assetContainer;
+                assetContainer?.geometries.push(babylonMesh.geometry!);
+            });
             if (this._loadingOptions.invertY) {
                 babylonMesh.scaling.y *= -1;
             }

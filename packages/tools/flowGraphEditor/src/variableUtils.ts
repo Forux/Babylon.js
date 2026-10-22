@@ -5,10 +5,59 @@
 
 import { type FlowGraph } from "core/FlowGraph/flowGraph";
 import { type FlowGraphBlock } from "core/FlowGraph/flowGraphBlock";
+import { type FlowGraphContext } from "core/FlowGraph/flowGraphContext";
 import { FlowGraphBlockNames } from "core/FlowGraph/Blocks/flowGraphBlockNames";
 import { Vector2, Vector3, Vector4 } from "core/Maths/math.vector";
 import { Color3, Color4 } from "core/Maths/math.color";
 import { FlowGraphInteger } from "core/FlowGraph/CustomTypes/flowGraphInteger";
+
+/**
+ * Sets a runtime variable and records an explicit editor-authored default when the variable
+ * originates from a canonical KHR_interactivity graph.
+ * @param flowGraph graph containing the variable
+ * @param context execution context to update
+ * @param name variable name
+ * @param value authored value
+ */
+export function SetVariableAuthoringValue(flowGraph: FlowGraph, context: FlowGraphContext, name: string, value: unknown): void {
+    context.setVariable(name, value);
+    const match = /^staticVariable_(0|[1-9]\d*)$/.exec(name);
+    const provenance = flowGraph.metadata?.khrInteractivity;
+    if (!match) {
+        if (provenance?.source) {
+            provenance.authoredVariableStructureChanged = true;
+        }
+        return;
+    }
+    if (!provenance?.source?.variables) {
+        return;
+    }
+    const index = parseInt(match[1], 10);
+    const variable = provenance.source.variables[index];
+    if (!variable) {
+        return;
+    }
+    const authoredType = context.getVariableType(name);
+    const authoredAsReference = authoredType ? IsSceneObjectType(authoredType as VariableTypeName) : false;
+    let components: unknown[];
+    if (Array.isArray(value)) {
+        components = value.slice();
+    } else if (value && typeof value === "object" && typeof (value as { asArray?: () => unknown[] }).asArray === "function") {
+        components = (value as { asArray: () => unknown[] }).asArray();
+    } else if (value instanceof FlowGraphInteger) {
+        components = [value.value];
+    } else if (value === undefined && (provenance.source.types?.[variable.type]?.signature === "ref" || authoredAsReference)) {
+        components = [""];
+    } else {
+        components = [value];
+    }
+    provenance.authoredVariableValues ||= {};
+    provenance.authoredVariableValues[index] = components;
+    if (authoredType) {
+        provenance.authoredVariableTypes ||= {};
+        provenance.authoredVariableTypes[index] = authoredType;
+    }
+}
 
 // -------------------------------------------------------
 // Variable type system (editor-side)
@@ -352,6 +401,87 @@ export function GatherVariables(fg: FlowGraph): IVariableEntry[] {
 }
 
 /**
+ * Map a flow-graph rich-type name (the {@link FlowGraphTypes} string stored on a
+ * connection's `richType.typeName`) to an editor {@link VariableTypeName}.
+ * Returns "any" for rich types the editor does not model (Quaternion, Matrix, etc.).
+ * @param typeName - the rich-type name to map
+ * @returns the matching editor variable type name, or "any"
+ */
+function MapRichTypeNameToVariableType(typeName: string | undefined): VariableTypeName {
+    switch (typeName) {
+        case "string":
+        case "number":
+        case "boolean":
+        case "FlowGraphInteger":
+        case "Vector2":
+        case "Vector3":
+        case "Vector4":
+        case "Color3":
+        case "Color4":
+            return typeName;
+        default:
+            return "any";
+    }
+}
+
+/**
+ * Statically infer variable types from the SetVariable blocks that write them, without
+ * running the graph. For each variable a SetVariable block sets, the type is deduced from
+ * (in order of preference): the connected source output's rich type, the value input's own
+ * rich type, the value input's literal default value, then the last value the input saw.
+ * This lets the variables panel display meaningful types even while the graph is stopped,
+ * where no runtime context values exist to infer from.
+ * @param fg - The flow graph to scan.
+ * @returns A map of variable name to inferred type. Variables whose type cannot be deduced are omitted.
+ */
+export function InferVariableTypesFromBlocks(fg: FlowGraph): Map<string, VariableTypeName> {
+    const types = new Map<string, VariableTypeName>();
+
+    const inferFromInput = (variableName: string, input?: FlowGraphBlock["dataInputs"][number]): void => {
+        if (!input || types.has(variableName)) {
+            return;
+        }
+        let inferred: VariableTypeName = "any";
+        // 1. The connected source output's rich type (SetVariable inputs are RichTypeAny, so the
+        // useful type information lives on whatever output is wired into them).
+        if (input.isConnected() && input._connectedPoint.length > 0) {
+            inferred = MapRichTypeNameToVariableType(input._connectedPoint[0].richType?.typeName);
+        }
+        // 2. The input's own rich type (in case a future block declares a typed value input).
+        if (inferred === "any") {
+            inferred = MapRichTypeNameToVariableType(input.richType?.typeName);
+        }
+        // 3. The literal default value typed directly into the input.
+        if (inferred === "any") {
+            inferred = InferVariableType((input as unknown as { _defaultValue?: unknown })._defaultValue);
+        }
+        // 4. The last value the input resolved to during a prior run (debug snapshot).
+        if (inferred === "any") {
+            inferred = InferVariableType(input._getLastValue());
+        }
+        if (inferred !== "any") {
+            types.set(variableName, inferred);
+        }
+    };
+
+    for (const block of fg.getAllBlocks()) {
+        if (block.getClassName() !== FlowGraphBlockNames.SetVariable) {
+            continue;
+        }
+        const config = block.config as any;
+        if (config?.variables) {
+            for (const v of config.variables) {
+                inferFromInput(v, block.getDataInput(v));
+            }
+        } else if (config?.variable) {
+            inferFromInput(config.variable, block.getDataInput("value"));
+        }
+    }
+
+    return types;
+}
+
+/**
  * Gather all variable names from a flow graph, excluding variables owned
  * by a specific block (to avoid self-reference in pickers).
  * @param fg - The flow graph to scan.
@@ -406,6 +536,9 @@ export function RenameVariable(fg: FlowGraph, oldName: string, newName: string):
     if (!newName || newName === oldName) {
         return;
     }
+    if (fg.metadata?.khrInteractivity?.source) {
+        fg.metadata.khrInteractivity.authoredVariableStructureChanged = true;
+    }
 
     for (const block of fg.getAllBlocks()) {
         const className = block.getClassName();
@@ -451,6 +584,9 @@ export function RenameVariable(fg: FlowGraph, oldName: string, newName: string):
  * @param name - The variable name to delete.
  */
 export function DeleteVariable(fg: FlowGraph, name: string): void {
+    if (fg.metadata?.khrInteractivity?.source) {
+        fg.metadata.khrInteractivity.authoredVariableStructureChanged = true;
+    }
     const blocksToRemove: FlowGraphBlock[] = [];
 
     for (const block of fg.getAllBlocks()) {
@@ -509,6 +645,13 @@ export function FormatVariableValue(val: unknown): string {
     }
     if (val === null) {
         return "null";
+    }
+    if (Array.isArray(val)) {
+        try {
+            return JSON.stringify(val);
+        } catch {
+            return "[object]";
+        }
     }
     if (typeof val === "object") {
         if (typeof (val as any).toString === "function" && (val as any).toString !== Object.prototype.toString) {

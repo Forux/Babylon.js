@@ -54,7 +54,7 @@ export class ScreenSpaceCurvaturePostProcess extends PostProcess {
         return "ScreenSpaceCurvaturePostProcess";
     }
 
-    protected override _effectWrapper: ThinScreenSpaceCurvaturePostProcess;
+    declare protected _effectWrapper: ThinScreenSpaceCurvaturePostProcess;
 
     /**
      * Creates a new instance ScreenSpaceCurvaturePostProcess
@@ -140,8 +140,8 @@ export class ScreenSpaceCurvaturePostProcess extends PostProcess {
                     targetCamera,
                     parsedPostProcess.renderTargetSamplingMode,
                     scene.getEngine(),
-                    parsedPostProcess.textureType,
-                    parsedPostProcess.reusable
+                    parsedPostProcess.reusable,
+                    parsedPostProcess.textureType
                 );
             },
             parsedPostProcess,

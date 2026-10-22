@@ -72,6 +72,16 @@ export const enum InternalTextureSource {
      * Texture content is a depth texture
      */
     Depth,
+    /**
+     * Texture wraps an externally created graphics resource (WebGL handle, GPUTexture,
+     * native handle, etc.) supplied via wrap{WebGL,Native,WebGPU}Texture. On dispose,
+     * the wrapped resource is released along with the InternalTexture just like any
+     * other source. Consumers can repoint the wrapper at a fresh external handle
+     * (e.g., after context-loss / device-loss restore) via
+     * updateWrapped{WebGL,Native,WebGPU}Texture without losing references held by
+     * materials, render-target wrappers, particle systems, etc.
+     */
+    External,
 }
 
 /**
@@ -125,7 +135,7 @@ export class InternalTexture extends TextureSampler {
     /**
      * Gets the number of mip levels for this texture.
      * Note: This property has the correct value only if the texture was created through
-     * `createRawTexture` or `createRawTexture2DArray`.
+     * `createRawTexture`, `createRawTexture2DArray`, or (on WebGPU) `createRawTexture3D`.
      */
     public mipLevelCount: number = 1;
     /**
@@ -148,6 +158,8 @@ export class InternalTexture extends TextureSampler {
      * Observable called when the texture load is raising an error
      */
     public onErrorObservable = new Observable<Partial<{ message: string; exception: any }>>();
+    /** @internal */
+    public _loadError: Nullable<Partial<{ message: string; exception: any }>> = null;
     /**
      * If this callback is defined it will be called instead of the default _rebuild function
      */
@@ -326,6 +338,12 @@ export class InternalTexture extends TextureSampler {
      */
     public incrementReferences(): void {
         this._references++;
+    }
+
+    /** @internal */
+    public _setError(message?: string, exception?: any): void {
+        this._loadError = { message, exception };
+        this.onErrorObservable.notifyObservers(this._loadError);
     }
 
     /**
@@ -544,7 +562,9 @@ export class InternalTexture extends TextureSampler {
                     },
                     null,
                     this.format,
-                    this._extension
+                    this._extension,
+                    undefined,
+                    ArrayBuffer.isView(this._buffer) ? this._buffer : null
                 );
                 proxy._sphericalPolynomial = this._sphericalPolynomial;
                 return;
@@ -552,6 +572,13 @@ export class InternalTexture extends TextureSampler {
             case InternalTextureSource.DepthStencil:
             case InternalTextureSource.Depth: {
                 // Will be handled at the RenderTargetWrapper level
+                break;
+            }
+
+            case InternalTextureSource.External: {
+                // The underlying resource is owned by the host application; Babylon cannot rebuild it.
+                // The host re-supplies a fresh handle via updateWrappedWebGLTexture / updateWrappedNativeTexture /
+                // updateWrappedWebGPUTexture from its onContextRestoredObservable handler.
                 break;
             }
         }

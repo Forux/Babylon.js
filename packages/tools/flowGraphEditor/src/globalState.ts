@@ -22,6 +22,7 @@ import { FlowGraphInteger } from "core/FlowGraph/CustomTypes/flowGraphInteger";
 import { type IFlowGraphValidationResult, ValidateFlowGraphWithBlockList } from "core/FlowGraph/flowGraphValidator";
 import { type HelpTopicId } from "./components/help/helpContent";
 import { FlowGraphCoordinator } from "core/FlowGraph/flowGraphCoordinator";
+import { type IKHRInteractivityImportResult } from "loaders/glTF/2.0/Extensions/KHR_interactivity.pure";
 
 /**
  * Class used to hold the global state of the flow graph editor
@@ -47,6 +48,8 @@ export class GlobalState {
     onZoomToFitRequiredObservable = new Observable<void>();
     /** Observable triggered when reorganization is required */
     onReOrganizedRequiredObservable = new Observable<void>();
+    /** Observable triggered when a flow-aware graph sort is required */
+    onSortGraphRequiredObservable = new Observable<void>();
     /** Observable triggered when log entry is required */
     onLogRequiredObservable = new Observable<LogEntry>();
     /** Observable triggered when loading state changes */
@@ -75,6 +78,15 @@ export class GlobalState {
     pointerOverCanvas: boolean = false;
     /** Lock object for property grid */
     lockObject = new LockObject();
+
+    /** Current MCP editor-session URL. */
+    mcpSessionUrl: string | null = null;
+    /** Whether the editor is connected to an MCP session. */
+    mcpSessionConnected: boolean = false;
+    /** Active MCP session event stream. */
+    mcpEventSource: EventSource | null = null;
+    /** Observable triggered when MCP session connection state changes. */
+    onMcpSessionStateChangedObservable = new Observable<boolean>();
 
     // ── Time Scale ─────────────────────────────────────────────────────
     /** Observable triggered when the time scale changes. */
@@ -111,6 +123,12 @@ export class GlobalState {
         if (!this.sceneContext) {
             return;
         }
+        // In host mode the engine belongs to the running application. Patching its getDeltaTime
+        // or replacing customAnimationFrameRequester would permanently alter the live app's render
+        // loop (there is no restore path), so never touch a borrowed engine's timing.
+        if (!this.sceneContext.ownsScene) {
+            return;
+        }
         const engine = this.sceneContext.engine;
         // Store original only once per engine instance
         if (!this._originalGetDeltaTime) {
@@ -145,9 +163,21 @@ export class GlobalState {
     /** Optional custom save handler */
     customSave?: { label: string; action: (data: string) => Promise<void> };
 
+    /** Reason serialization is unavailable for the currently loaded graph set, or null when it is supported. */
+    serializationDisabledReason: Nullable<string> = null;
+
+    /** Whether the active coordinator depends on runtime services scoped to its imported asset. */
+    hasImportScopedRuntime = false;
+
+    /** Canonical KHR_interactivity import associated with the active editor coordinator. */
+    khrInteractivityImportResult: Nullable<IKHRInteractivityImportResult> = null;
+
     // ── Multi-Graph / Coordinator ──────────────────────────────────────
     /** The coordinator that owns all graphs in this editor session. */
     private _coordinator: Nullable<FlowGraphCoordinator> = null;
+
+    /** Coordinators created by editor parsing or graph creation and therefore safe for the editor to dispose. */
+    private readonly _editorOwnedCoordinators = new WeakSet<FlowGraphCoordinator>();
 
     /** Index of the currently active (displayed) graph within the coordinator. */
     private _activeGraphIndex: number = 0;
@@ -173,11 +203,32 @@ export class GlobalState {
      * This is the primary entry point when loading a new set of graphs.
      */
     public set coordinator(coordinator: Nullable<FlowGraphCoordinator>) {
+        this.setCoordinator(coordinator);
+    }
+
+    /**
+     * Sets the active coordinator and records whether its lifecycle belongs to the editor.
+     * @param coordinator coordinator to activate
+     * @param editorOwned whether the editor may dispose the coordinator when replacing it
+     */
+    public setCoordinator(coordinator: Nullable<FlowGraphCoordinator>, editorOwned = false): void {
+        if (coordinator && editorOwned) {
+            this._editorOwnedCoordinators.add(coordinator);
+        }
         this._coordinator = coordinator;
         if (coordinator && coordinator.flowGraphs.length > 0) {
             this._activeGraphIndex = 0;
             this._activateGraph(coordinator.flowGraphs[0]);
         }
+    }
+
+    /**
+     * Returns whether a coordinator's lifecycle belongs to this editor.
+     * @param coordinator coordinator to inspect
+     * @returns true when the editor created and may dispose the coordinator
+     */
+    public isCoordinatorEditorOwned(coordinator: Nullable<FlowGraphCoordinator>): boolean {
+        return !!coordinator && this._editorOwnedCoordinators.has(coordinator);
     }
 
     /**
@@ -210,11 +261,13 @@ export class GlobalState {
      * @returns the newly created FlowGraph
      */
     public addGraph(): FlowGraph {
-        if (!this._coordinator) {
-            this._coordinator = new FlowGraphCoordinator({ scene: this.scene });
+        let coordinator = this._coordinator;
+        if (!coordinator) {
+            coordinator = new FlowGraphCoordinator({ scene: this.scene });
+            this.setCoordinator(coordinator, true);
         }
-        const graph = this._coordinator.createGraph();
-        this._activeGraphIndex = this._coordinator.flowGraphs.indexOf(graph);
+        const graph = coordinator.createGraph();
+        this._activeGraphIndex = coordinator.flowGraphs.indexOf(graph);
         this._activateGraph(graph);
         this.onGraphListChanged.notifyObservers();
         return graph;
@@ -377,6 +430,20 @@ export class GlobalState {
         if (this._validationDebounceTimer !== null) {
             clearTimeout(this._validationDebounceTimer);
             this._validationDebounceTimer = null;
+        }
+    }
+
+    /**
+     * Undo any mutations the editor applied to the live flow graph so it is left in the same shape
+     * it had before the editor opened. Critical for host mode, where the graph belongs to a running
+     * application: without this, the editor's `createContext` wrapper would outlive the editor and
+     * keep re-injecting editor snapshot data into contexts the application creates later.
+     * Call this during teardown.
+     */
+    public restoreLiveGraph(): void {
+        if (this._originalCreateContext && this._flowGraph) {
+            this._flowGraph.createContext = this._originalCreateContext;
+            this._originalCreateContext = null;
         }
     }
 
@@ -771,12 +838,16 @@ export class GlobalState {
     public continueExecution(): void {
         const ctx = this._flowGraph?.getContext(this.selectedContextIndex);
         ctx?.continueExecution();
+        this.onBreakpointsChanged.notifyObservers();
     }
 
     /** Step one block and pause again */
     public stepExecution(): void {
         const ctx = this._flowGraph?.getContext(this.selectedContextIndex);
         ctx?.stepExecution();
+        if (!ctx?.pendingActivation) {
+            this.onBreakpointsChanged.notifyObservers();
+        }
     }
 
     // ── Execution Context Management ───────────────────────────────────
@@ -864,6 +935,14 @@ export class GlobalState {
 
     /** The scene context populated when a Playground snippet is loaded */
     sceneContext: Nullable<SceneContext> = null;
+    /** Canvas retained across scene-preview pane mounts so its engine and WebGL context remain usable. */
+    scenePreviewCanvas: Nullable<HTMLCanvasElement> = null;
+    /** The source used to create the current preview scene, if known. */
+    sceneSource: "default" | "snippet" | "file" | "host" | null = null;
+    /** Original GLB for source-preserving behavior authoring; cleared when the preview source changes. */
+    sourceGlb: { file: File; companionFiles?: File[]; nodeCount: number; hasAnimations: boolean; authoredBehavior: boolean; externalResourceUris: string[] } | null = null;
+    /** Retained glTF file used to apply behavior edits without serializing the preview scene. */
+    sourceGltf: { file: File; externalResourceUris: string[] } | null = null;
     /** Observable triggered when the scene context changes (snippet loaded/disposed) */
     onSceneContextChanged = new Observable<Nullable<SceneContext>>();
 
@@ -937,6 +1016,16 @@ export class GlobalState {
     }
 
     /**
+     * Whether the given graph lives on the live host scene supplied to the editor. Such graphs
+     * belong to a running application, so the editor must not stop or otherwise disrupt them.
+     * @param graph - the graph to test
+     * @returns true when the graph runs on the host scene
+     */
+    private _isHostGraph(graph: Nullable<FlowGraph>): boolean {
+        return !!graph && !!this.hostScene && graph.scene === this.hostScene;
+    }
+
+    /**
      * Sets the current flow graph and wires the scene-context ↔ assets-context bridge.
      * When a SceneContext is set (via snippet load), all existing and future
      * FlowGraphContext execution contexts will have their assetsContext updated
@@ -956,7 +1045,8 @@ export class GlobalState {
         // Stop the old graph to detach its event observer from the scene
         // coordinator.  Without this, the old graph's SceneDispose handler
         // could fire unexpectedly when the preview scene is reloaded.
-        if (this._flowGraph && this._flowGraph !== flowGraph) {
+        // Never stop a live host graph — it belongs to the running application.
+        if (this._flowGraph && this._flowGraph !== flowGraph && !this._isHostGraph(this._flowGraph)) {
             if (this._flowGraph.state !== FlowGraphState.Stopped) {
                 this._flowGraph.stop();
             }
@@ -968,19 +1058,16 @@ export class GlobalState {
             return;
         }
 
-        // The editor always starts in Stopped state — the user must explicitly
-        // press Start or Reset.  The graph may arrive already started when
-        // opened from KHR_interactivity or another runtime path.
-        if (flowGraph.state === FlowGraphState.Started || flowGraph.state === FlowGraphState.Paused) {
-            // Snapshot user variables before stop() clears execution contexts.
-            // These variables (e.g. pickedMesh_0 from KHR_interactivity) are
-            // set during parsing and would be lost when stop() empties contexts.
-            this._snapshotUserVariablesFrom(flowGraph);
+        // Snapshot user variables so Start/Reset can restore them regardless of run state.
+        // These variables (e.g. pickedMesh_0 from KHR_interactivity) are set during parsing and
+        // would otherwise be lost when stop() empties execution contexts.
+        this._snapshotUserVariablesFrom(flowGraph);
+
+        // The editor normally forces a Stopped graph so it exclusively drives execution (the user
+        // must press Start or Reset). A live host graph is exempt: halting it would freeze the
+        // running application, and closing the editor would leave it permanently stopped.
+        if (!this._isHostGraph(flowGraph) && (flowGraph.state === FlowGraphState.Started || flowGraph.state === FlowGraphState.Paused)) {
             flowGraph.stop();
-        } else {
-            // Graph is already stopped but may still have parsed contexts with
-            // variables that we need to preserve for when start() is called.
-            this._snapshotUserVariablesFrom(flowGraph);
         }
 
         // Wire the observer: when scene context changes, update all execution contexts
@@ -990,6 +1077,14 @@ export class GlobalState {
             const assetsContainer: IAssetContainer | undefined = ctx?.scene;
             this._applyAssetsContextToGraph(assetsContainer);
             if (ctx?.scene) {
+                // When attached to a live host scene, the graph is already authored against this
+                // exact scene: its contexts, asset references, and engine belong to the running
+                // application. Re-pointing/remapping or patching the host engine's timing would
+                // corrupt the live graph, so only refresh the assets context above and stop here.
+                if (this.sceneSource === "host") {
+                    return;
+                }
+
                 // Patch the new engine's getDeltaTime to respect the current time scale
                 this._originalGetDeltaTime = null; // reset so _applyEngineTimeScale stores the new engine's original
                 this._applyEngineTimeScale();
@@ -1093,17 +1188,21 @@ export class GlobalState {
         // If a scene context is already loaded, apply it immediately
         if (this.sceneContext) {
             this._applyAssetsContextToGraph(this.sceneContext.scene);
-            // Remap asset references (animation groups, meshes, etc.) that
-            // couldn't be resolved during parsing because the graph was parsed
-            // against the editor's host scene, not the preview scene.
-            this._remapAssetReferences(this.sceneContext.scene);
-            this._cacheSceneIdToNameMap(this.sceneContext.scene);
-            if (typeof flowGraph.setScene === "function") {
-                flowGraph.setScene(this.sceneContext.scene);
+            // A live host scene owns the graph already; skip remapping/re-pointing (see the
+            // scene-context observer above for the rationale) and only refresh the assets context.
+            if (this.sceneSource !== "host") {
+                // Remap asset references (animation groups, meshes, etc.) that
+                // couldn't be resolved during parsing because the graph was parsed
+                // against the editor's host scene, not the preview scene.
+                this._remapAssetReferences(this.sceneContext.scene);
+                this._cacheSceneIdToNameMap(this.sceneContext.scene);
+                if (typeof flowGraph.setScene === "function") {
+                    flowGraph.setScene(this.sceneContext.scene);
+                }
+                // Re-create contexts from snapshots so the editor UI has live
+                // contexts to display (variables panel, context selector, etc.)
+                this._restoreContextsFromSnapshots(flowGraph);
             }
-            // Re-create contexts from snapshots so the editor UI has live
-            // contexts to display (variables panel, context selector, etc.)
-            this._restoreContextsFromSnapshots(flowGraph);
         }
 
         // Re-subscribe debug observers if debug mode is active
@@ -1466,6 +1565,30 @@ export class GlobalState {
      */
     public snapshotUserVariables(): void {
         this._snapshotUserVariablesFrom();
+    }
+
+    /**
+     * Recreate saved execution contexts after an operation that clears them.
+     * Keeps stopped graphs editable in the editor without starting execution.
+     */
+    public restoreSavedContexts(): void {
+        if (!this._flowGraph) {
+            return;
+        }
+
+        const previousContextCount = this._flowGraph.contextCount;
+        this._restoreContextsFromSnapshots(this._flowGraph);
+        const currentContextCount = this._flowGraph.contextCount;
+
+        if (currentContextCount === previousContextCount) {
+            return;
+        }
+
+        if (currentContextCount > 0 && this._selectedContextIndex >= currentContextCount) {
+            this._selectedContextIndex = currentContextCount - 1;
+        }
+        this.onContextListChanged.notifyObservers();
+        this.onSelectedContextChanged.notifyObservers(this._selectedContextIndex);
     }
 
     /**

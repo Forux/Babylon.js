@@ -1,6 +1,6 @@
 import { type DeepImmutable, type Nullable } from "../types";
 import { Clamp, WithinEpsilon } from "./math.scalar.functions";
-import { Vector2, Vector3, Quaternion, Matrix, type Vector4 } from "./math.vector";
+import { Vector2, Vector3, Quaternion, Matrix, type Vector4 } from "./math.vector.pure";
 import { Epsilon } from "./math.constants";
 
 /**
@@ -835,7 +835,7 @@ export class Path3D {
     private _getLastNonNullVector(index: number): Vector3 {
         let i = 1;
         let nLVector: Vector3 = this._curve[index].subtract(this._curve[index - i]);
-        while (nLVector.length() === 0 && index > i + 1) {
+        while (nLVector.length() === 0 && index > i) {
             i++;
             nLVector = this._curve[index].subtract(this._curve[index - i]);
         }

@@ -5,6 +5,12 @@ import { type Vector2 } from "core/Maths/math.vector";
  */
 export type OBJLoadingOptions = {
     /**
+     * Defines the character encoding used to decode OBJ and MTL files.
+     * Use "auto" to detect UTF-8/UTF-16 and fall back to GB18030, or provide an encoding label supported by TextDecoder.
+     * Defaults to "auto".
+     */
+    encoding?: string;
+    /**
      * Defines if UVs are optimized by default during load.
      */
     optimizeWithUV: boolean;
@@ -21,6 +27,12 @@ export type OBJLoadingOptions = {
      * Invert Y-Axis of referenced textures on load
      */
     invertTextureY: boolean;
+    /**
+     * Wait for referenced textures to finish loading before completing the OBJ load.
+     * When enabled, texture loading failures follow materialLoadingFailsSilently.
+     * Defaults to false for backwards compatibility.
+     */
+    waitForTextures?: boolean;
     /**
      * Include in meshes the vertex colors available in some OBJ files.  This is not part of OBJ standard.
      */

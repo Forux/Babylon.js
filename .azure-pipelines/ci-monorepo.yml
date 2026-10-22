@@ -5,7 +5,7 @@
 # IMPORTANT SETUP NOTES:
 # 1. Link variable groups (see VARIABLE-GROUPS.md):
 #    - BabylonJS-CI-Infrastructure
-#    - BabylonJS-BrowserStack (BROWSERSTACK_ACCESS_KEY, BROWSERSTACK_USERNAME)
+#    - Browserstack-Opensource (BROWSERSTACK_ACCESS_KEY, BROWSERSTACK_USERNAME)
 #    - BabylonJS-Deployment (DEPLOY_TOKEN, DEPLOYMENT_SERVER)
 #
 # 2. Fork build settings (allow secrets, require comments for non-team members)
@@ -59,7 +59,7 @@ resources:
 
 variables:
     - group: BabylonJS-CI-Infrastructure
-    - group: BabylonJS-BrowserStack
+    - group: Browserstack-Opensource
     - group: BabylonJS-Deployment
     - name: BuildName
       value: $(Build.SourceBranch)
@@ -67,6 +67,21 @@ variables:
       value: "chrome@143:OSX Sonoma"
     - name: system.debug
       value: false
+    # Stable tool-cache locations outside the repo working dir. Cache@2 persists
+    # npm/Playwright across runs; Nx uses its directory only within each job.
+    - name: npm_config_cache
+      value: $(Pipeline.Workspace)/.npm
+    - name: NX_CACHE_DIRECTORY
+      value: $(Pipeline.Workspace)/.nxcache
+    # Bound the job-local Nx cache so build outputs retain enough disk headroom.
+    # It is not persisted across hosted agents; see templates/cache-steps.yml.
+    - name: NX_MAX_CACHE_SIZE
+      value: 4GB
+    - name: PLAYWRIGHT_BROWSERS_PATH
+      value: $(Pipeline.Workspace)/.playwright
+    # Cache location for the pinned Khronos KHR_interactivity conformance assets.
+    - name: KHR_ASSETS_CACHE
+      value: $(Pipeline.Workspace)/.khr-interactivity-assets
 
 pool:
     vmImage: ubuntu-latest
@@ -85,11 +100,11 @@ jobs:
                 fetchDepth: 0
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                version: "22.x"
+                version: "24.x"
 
           - bash: |
                 git diff --name-status $(git rev-parse origin/master) $(git rev-parse HEAD) | grep -q "what's new.md" && echo "##vso[task.setvariable variable=WhatsNewChanged]true"
@@ -121,7 +136,7 @@ jobs:
                 snapshotPath: "$(BuildName)"
 
           - script: |
-                curl "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(BuildName)" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(BuildName)" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
             displayName: "Clear snapshot"
             condition: and(succeeded(), eq(variables['SNAPSHOTEXISTS'], 'true'), not(eq(variables['Build.SourceBranchName'], 'master')))
 
@@ -170,8 +185,10 @@ jobs:
 
                     If that was unintentional please make sure to revert those changes or close this PR.
 
-          - script: npm install
-            displayName: "npm install"
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "npm ci"
             retryCountOnTaskFailure: 1
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
@@ -205,7 +222,6 @@ jobs:
 
           - task: Npm@1
             displayName: "Test es version of UMD packages"
-            continueOnError: true
             inputs:
                 command: custom
                 customCommand: "run test:escheck"
@@ -223,11 +239,13 @@ jobs:
             condition: and(succeeded(), eq(variables['SMARTFILTERSCHANGED'], 'true'))
 
           - script: |
+                printf '%s\n' "$(Build.SourceVersion)" > .snapshot/build-source-version.txt
+
                 cd .snapshot
                 zip -r ../snapshot.zip *
                 cd ..
 
-                curl $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
+                curl --fail-with-body --silent --show-error $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
                   -H "Content-Type: multipart/form-data" \
                   -H "Authorization: Bearer $(DEPLOY_TOKEN)" \
                   -F "path=$(BuildName)" \
@@ -279,48 +297,43 @@ jobs:
                     https://sfe.babylonjs.com/?snapshot=$(BuildName)
 
     # ============================================================================
-    # ES6
-    # Builds ES6 modules and generates file size reports
+    # ES6 (libs + visualization)
+    # Builds only the ES6 lib packages (core/gui/loaders/…) that the ES6
+    # visualization tests consume, then runs those tests. The editor/tool
+    # builds, tree-shaking check, and file-size report run in parallel in the
+    # sibling ES6Tools job, keeping them off the visualization critical path.
     # No dependencies - runs immediately
     # ============================================================================
     - job: ES6
-      displayName: "ES6"
+      displayName: "ES6 (libs + visualization)"
       steps:
           - template: templates/checkout-with-tag-override.yml
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                version: "22.x"
+                version: "24.x"
 
-          - script: npm install
-            displayName: "npm install"
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "npm ci"
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
                 PUPPETEER_SKIP_DOWNLOAD: "true"
 
-          - task: Npm@1
-            displayName: "npm build es6"
-            inputs:
-                command: custom
-                customCommand: "run build:es6"
-
+          # Only the lib packages (core/gui/loaders/…) are needed for the
+          # visualization tests below. The editor/tool builds and the
+          # tree-shaking check run in parallel in the ES6Tools job.
           - bash: |
-                npx nx run-many --target=prepublishOnly --all
-            displayName: "Make sure es6 packages are ready"
-            continueOnError: true
+                npm run build:assets:smart-filters && npm run build:es6:libs
+            displayName: "npm build es6 libs"
 
           - template: templates/check-snapshot-exists.yml
             parameters:
                 snapshotPath: "$(BuildName)/testResults/es6visplaywright"
-
-          - task: Npm@1
-            displayName: "Test ES6 packages"
-            inputs:
-                command: custom
-                customCommand: "run test:es6-packages -w @tools/tests"
 
           - bash: .azure-pipelines/browserstack-wait.sh npx playwright test --config ./playwright.browserstack.config.ts
             displayName: "ES6 visualization tests (BrowserStack)"
@@ -334,7 +347,7 @@ jobs:
                 BROWSERSTACK_ACCESS_KEY: $(BROWSERSTACK_ACCESS_KEY)
 
           - script: |
-                curl "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(BuildName)/testResults/es6visplaywright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(BuildName)/testResults/es6visplaywright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
             displayName: "Delete ES6 visualization test results"
             continueOnError: true
             condition: eq(variables['SNAPSHOTEXISTS'], 'true')
@@ -360,6 +373,51 @@ jobs:
                 testResultsFormat: JUnit
                 testResultsFiles: "./junit.xml"
 
+    # ============================================================================
+    # ES6 TOOLS, TREE-SHAKING, AND FILE SIZES
+    # Runs the full ES6 build (editor/tool packages + check:treeshaking-all),
+    # validates publishability, and generates/uploads the file-size report.
+    # Split out of the ES6 job so this work runs in parallel with the ES6
+    # visualization tests instead of gating them. Blocking: tree-shaking and
+    # build failures fail the pipeline here just as they did in the ES6 job.
+    # No dependencies - runs immediately
+    # ============================================================================
+    - job: ES6Tools
+      displayName: "ES6 tools, tree-shaking, and file sizes"
+      steps:
+          - template: templates/checkout-with-tag-override.yml
+
+          - task: UseNode@1
+            displayName: "Use Node 24.x"
+            continueOnError: true
+            retryCountOnTaskFailure: 1
+            inputs:
+                version: "24.x"
+
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "npm ci"
+            env:
+                PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
+                PUPPETEER_SKIP_DOWNLOAD: "true"
+
+          - task: Npm@1
+            displayName: "npm build es6"
+            inputs:
+                command: custom
+                customCommand: "run build:es6"
+
+          - bash: |
+                npx nx run-many --target=prepublishOnly --all
+            displayName: "Make sure es6 packages are ready"
+
+          - task: Npm@1
+            displayName: "Test ES6 packages"
+            inputs:
+                command: custom
+                customCommand: "run test:es6-packages -w @tools/tests"
+
           - task: Npm@1
             displayName: "npm build modules size"
             inputs:
@@ -377,7 +435,7 @@ jobs:
                 zip ../../../../snapshot.zip fileSizes.json
                 cd ../../../..
 
-                curl $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
+                curl --fail-with-body --silent --show-error $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
                   -H "Content-Type: multipart/form-data" \
                   -H "Authorization: Bearer $(DEPLOY_TOKEN)" \
                   -F "path=$(BuildName)" \
@@ -396,28 +454,27 @@ jobs:
           - template: templates/checkout-with-tag-override.yml
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                version: "22.x"
+                version: "24.x"
 
-          - script: npm install
-            displayName: "npm install"
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "npm ci"
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
                 PUPPETEER_SKIP_DOWNLOAD: "true"
 
-          - script: npx prettier --list-different "./packages/**/src/**/*.{ts,tsx,js,json,scss,css}"
+          - script: npm run format:check
             displayName: "Formatting"
 
           - script: npm run lint:check-ci
             displayName: "Linting"
             env:
                 NODE_OPTIONS: "--max-old-space-size=8192"
-
-          - script: npm run check:treeshaking
-            displayName: "Tree-shaking verification"
 
     # ============================================================================
     # TYPEDOC CHECK
@@ -433,14 +490,16 @@ jobs:
                 fetchDepth: 0
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                version: "22.x"
+                version: "24.x"
 
-          - script: npm install
-            displayName: "npm install"
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "npm ci"
             retryCountOnTaskFailure: 1
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
@@ -465,29 +524,105 @@ jobs:
                 failTaskOnFailedTests: true
 
     # ============================================================================
+    # DEPENDENCY COMPATIBILITY
+    # Exercise both supported Node minimums on Windows, plus Node 22 on Linux.
+    # The regular build and unit jobs cover Node 24 on Linux.
+    # ============================================================================
+    - job: DependencyCompatibility
+      displayName: "Node and Windows dependency compatibility"
+      dependsOn:
+          - FormatLint
+      strategy:
+          matrix:
+              WindowsNode22:
+                  vmImage: "windows-latest"
+                  NodeVersion: "22.22.2"
+              WindowsNode24:
+                  vmImage: "windows-latest"
+                  NodeVersion: "24.15.0"
+              LinuxNode22:
+                  vmImage: "ubuntu-latest"
+                  NodeVersion: "22.22.2"
+      pool:
+          vmImage: $(vmImage)
+      steps:
+          - template: templates/checkout-with-tag-override.yml
+
+          - task: UseNode@1
+            displayName: "Use Node $(NodeVersion)"
+            inputs:
+                version: $(NodeVersion)
+
+          - script: npx --yes npm@11.18.0 install --global npm@11.18.0
+            displayName: "Use npm 11.18.0"
+
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "Install locked dependencies"
+            env:
+                PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
+                PUPPETEER_SKIP_DOWNLOAD: "true"
+
+          - script: npm run build:source
+            displayName: "Build development packages"
+
+          - script: npm run test:unit -- --maxWorkers=2
+            displayName: "Unit tests"
+            env:
+                CI: "true"
+
+          - script: npm run build:umd:libs -- --maxParallel=2
+            displayName: "Build UMD libraries with Nx and Rollup"
+            env:
+                NX_DAEMON: "false"
+
+          - script: npm run build -w @tools/nme-mcp-server
+            displayName: "Build an ESM MCP server"
+
+          - script: npm run bundle:analyze -w @tools/viewer
+            displayName: "Build viewer analysis bundle"
+
+          - task: PublishTestResults@2
+            displayName: "Publish compatibility test results"
+            condition: succeededOrFailed()
+            inputs:
+                testResultsFormat: JUnit
+                testResultsFiles: "./junit.xml"
+                failTaskOnFailedTests: true
+
+    # ============================================================================
     # UNIT TESTS
-    # Depends on: Build, FormatLint
+    # Depends on: FormatLint (fail-fast gate only).
+    # Intentionally does NOT depend on Build: the unit suite runs in-process
+    # (vitest) and needs no Build snapshot. The one CDN-dependent assertion
+    # (moduleFileSize.test.ts -> fileSizes.json) already self-skips when the
+    # file is absent, so dropping the Build dependency changes no test outcome
+    # while moving this job out of the post-Build "wave 2" (keeps peak agents
+    # per PR at <= 8).
     # ============================================================================
     - job: UnitTests
       displayName: "Unit tests"
       dependsOn:
-          - Build
           - FormatLint
       steps:
           - template: templates/checkout-with-tag-override.yml
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                version: "22.x"
+                version: "24.x"
+
+          - template: templates/cache-steps.yml
 
           - task: Npm@1
-            displayName: "npm install"
+            displayName: "npm ci"
             retryCountOnTaskFailure: 1
             inputs:
-                command: install
+                command: custom
+                customCommand: "ci"
 
           - script: npm run test:unit
             displayName: "unit tests"
@@ -541,20 +676,24 @@ jobs:
           - template: templates/checkout-with-tag-override.yml
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                version: "22.x"
+                version: "24.x"
 
           - template: templates/check-snapshot-exists.yml
             parameters:
                 snapshotPath: "$(BuildName)/testResults/interactionplaywright"
 
+          - template: templates/cache-steps.yml
+            parameters:
+                playwright: true
+
           - script: |
-                npm install
+                npm ci
                 npx playwright install --with-deps
-            displayName: "npm install && playwright install"
+            displayName: "npm ci && playwright install"
             retryCountOnTaskFailure: 1
 
           - script: npm run test:interactions
@@ -567,7 +706,7 @@ jobs:
                 CI: "true"
 
           - script: |
-                curl "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(BuildName)/testResults/interactionplaywright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(BuildName)/testResults/interactionplaywright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
             displayName: "Delete test results"
             continueOnError: true
             condition: eq(variables['SNAPSHOTEXISTS'], 'true')
@@ -599,6 +738,99 @@ jobs:
                 testResultsFiles: "./packages/tools/tests/junit.xml"
 
     # ============================================================================
+    # KHR_INTERACTIVITY CONFORMANCE
+    # Depends on: Build, FormatLint
+    # Runs the pinned Khronos conformance corpus against the deployed snapshot (the same artifact the
+    # other browser suites test), so nothing is built inside the test agent. Gated at the job level on
+    # the Build job's affected-tags output so unaffected PRs never provision an agent.
+    # ============================================================================
+    - job: KHRInteractivityConformance
+      displayName: "KHR_interactivity conformance"
+      dependsOn:
+          - Build
+          - FormatLint
+      # Only run when a FlowGraph or glTF change (or a run-all "ALL" change) is detected by the Build
+      # job's ComputeVisTags step. Evaluated before the agent is provisioned, so an unrelated PR neither
+      # queues the job nor clones the repo. An unset value (e.g. ComputeVisTags failure) evaluates false
+      # and skips — safe because the suite is non-blocking and informational.
+      condition: >-
+          and(
+            succeeded(),
+            or(
+              eq(dependencies.Build.outputs['ComputeVisTags.AFFECTED_TAGS'], 'ALL'),
+              contains(dependencies.Build.outputs['ComputeVisTags.AFFECTED_TAGS'], 'FlowGraph'),
+              contains(dependencies.Build.outputs['ComputeVisTags.AFFECTED_TAGS'], 'glTF')
+            )
+          )
+      # A single run consumes the deployed snapshot and avoids redundant per-shard installation.
+      # Allow the expanded 369-test corpus, including aggregate durations and showcase rendering,
+      # to finish on software-rendered hosted agents, with headroom for setup and retries.
+      # Kept non-blocking (continueOnError) for now so an intermittent asset does not block merges;
+      # promote to a required gate once it has a track record of completing green.
+      continueOnError: true
+      timeoutInMinutes: 60
+      steps:
+          - template: templates/checkout-with-tag-override.yml
+
+          - task: UseNode@1
+            displayName: "Use Node 24.x"
+            continueOnError: true
+            retryCountOnTaskFailure: 1
+            inputs:
+                version: "24.x"
+
+          - template: templates/cache-steps.yml
+            parameters:
+                playwright: true
+
+          # The conformance assets are a large, rarely changing binary corpus, so cache them on
+          # the pinned revision. The key comes from the same file the fetch script reads, so a
+          # bumped revision automatically misses the cache instead of serving stale assets.
+          - task: Cache@2
+            displayName: "Cache KHR_interactivity assets"
+            inputs:
+                key: 'khrassets | "$(Agent.OS)" | scripts/khr-interactivity-assets.json'
+                path: $(KHR_ASSETS_CACHE)
+
+          - script: |
+                npm ci
+                npx playwright install --with-deps chromium
+            displayName: "npm ci && playwright install"
+            retryCountOnTaskFailure: 1
+
+          - script: node ./scripts/runKHRInteractivityAssetTests.mjs
+            displayName: "run KHR_interactivity conformance tests"
+            env:
+                CI: "true"
+                # Force Chrome. The shared Playwright config defaults to Firefox on CI, but the
+                # integration project only passes the `--use-angle=default` WebGL flag on the Chrome
+                # branch, so Firefox runs the conformance suite with no working WebGL context.
+                BROWSER: "Chrome"
+                # Select a consistent software backend instead of platform-dependent ANGLE defaults.
+                CUSTOM_FLAGS: "--use-angle=swiftshader --enable-unsafe-swiftshader"
+                # Consume the Build job's deployed snapshot (empty.html + the properly built UMD bundles)
+                # instead of building Babylon in-agent. This is what the other browser suites do and is
+                # what keeps the agent from running out of memory.
+                CDN_BASE_URL: "$(SNAPSHOT_CDN_URL)/$(BuildName)"
+                KHR_ASSETS_CACHE_DIR: $(KHR_ASSETS_CACHE)
+
+          - task: PublishTestResults@2
+            displayName: "Publish KHR_interactivity conformance results"
+            condition: succeededOrFailed()
+            inputs:
+                testResultsFormat: JUnit
+                testResultsFiles: "./khr-interactivity-junit.xml"
+                testRunTitle: "KHR_interactivity conformance"
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish conformance report"
+            condition: failed()
+            continueOnError: true
+            inputs:
+                targetPath: "khr-interactivity-report"
+                artifact: "khr-interactivity-report"
+
+    # ============================================================================
     # VISUALIZATION TESTS - WEBGL 2
     # Depends on: Build, FormatLint
     # Runs on BrowserStack
@@ -615,19 +847,21 @@ jobs:
           - template: templates/checkout-with-tag-override.yml
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                version: "22.x"
+                version: "24.x"
 
           - template: templates/check-snapshot-exists.yml
             parameters:
                 snapshotPath: "$(BuildName)/testResults/webgl2playwright"
 
+          - template: templates/cache-steps.yml
+
           - script: |
-                npm install
-            displayName: "npm install"
+                npm ci
+            displayName: "npm ci"
             retryCountOnTaskFailure: 1
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
@@ -652,7 +886,7 @@ jobs:
                 AFFECTED_TAGS: $(AFFECTED_TAGS)
 
           - script: |
-                curl "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(BuildName)/testResults/webgl2playwright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(BuildName)/testResults/webgl2playwright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
             displayName: "Delete test results"
             continueOnError: true
             condition: eq(variables['SNAPSHOTEXISTS'], 'true')
@@ -698,19 +932,21 @@ jobs:
           - template: templates/checkout-with-tag-override.yml
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                version: "22.x"
+                version: "24.x"
 
           - template: templates/check-snapshot-exists.yml
             parameters:
                 snapshotPath: "$(BuildName)/testResults/webgpuplaywright"
 
+          - template: templates/cache-steps.yml
+
           - script: |
-                npm install
-            displayName: "npm install"
+                npm ci
+            displayName: "npm ci"
             retryCountOnTaskFailure: 1
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
@@ -736,7 +972,7 @@ jobs:
                 AFFECTED_TAGS: $(AFFECTED_TAGS)
 
           - script: |
-                curl "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(BuildName)/testResults/webgpuplaywright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(BuildName)/testResults/webgpuplaywright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
             displayName: "Delete test results"
             continueOnError: true
             condition: eq(variables['SNAPSHOTEXISTS'], 'true')
@@ -777,7 +1013,7 @@ jobs:
       dependsOn:
           - Build
           - FormatLint
-      timeoutInMinutes: 15
+      timeoutInMinutes: 90
       pool:
           vmImage: windows-latest
       steps:
@@ -802,7 +1038,8 @@ jobs:
             displayName: "Disable JIT Debugging for Script"
 
           - script: |
-                curl "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_SNAPSHOT_CHECK)?buildNumber=$(BuildName)&fileTocheck=cdnSnapshot.zip" -o ./tmp.json -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_SNAPSHOT_CHECK)?buildNumber=$(BuildName)&fileTocheck=cdnSnapshot.zip" -o ./tmp.json -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+                if errorlevel 1 exit /b %errorlevel%
                 findstr "true" .\tmp.json >nul 2>&1
                 if %errorlevel% equ 0 (
                    echo snapshot exists
@@ -810,21 +1047,34 @@ jobs:
                     echo snapshot does not exist
                 )
 
-                curl "$(SNAPSHOT_CDN_URL)/$(BuildName)/cdnSnapshot.zip" -o snapshot.zip
+                curl --fail-with-body --silent --show-error "$(SNAPSHOT_CDN_URL)/$(BuildName)/cdnSnapshot.zip" -o snapshot.zip
                 if errorlevel 1 exit /b %errorlevel%
 
+                setlocal EnableDelayedExpansion
                 set destDir=..\BabylonNativeNightlyUnitTests\RelWithDebInfo\Assets
                 for /f %%i in ('dir /b %destDir%\babylon*') do (
-                  unzip -p snapshot.zip "**%%i" > %destDir%\%%i
+                  set sourceName=%%i
+                  if /i "!sourceName:~-3!"==".js" (
+                    set sourceName=!sourceName:.max.js=.es5.js!
+                    if "!sourceName!"=="%%i" set sourceName=!sourceName:.min.js=.es5.js!
+                    if "!sourceName!"=="%%i" set sourceName=!sourceName:.js=.es5.js!
+                  )
+                  unzip -p snapshot.zip "**!sourceName!" > %destDir%\%%i
                   if errorlevel 1 exit /b !errorlevel!
                 )
 
                 set destDir=..\BabylonNativeNightlyPlayground\RelWithDebInfo\Scripts
                 for /f %%i in ('dir /b %destDir%\babylon*') do (
-                  unzip -p snapshot.zip "**%%i" > %destDir%\%%i
+                  set sourceName=%%i
+                  if /i "!sourceName:~-3!"==".js" (
+                    set sourceName=!sourceName:.max.js=.es5.js!
+                    if "!sourceName!"=="%%i" set sourceName=!sourceName:.min.js=.es5.js!
+                    if "!sourceName!"=="%%i" set sourceName=!sourceName:.js=.es5.js!
+                  )
+                  unzip -p snapshot.zip "**!sourceName!" > %destDir%\%%i
                   if errorlevel 1 exit /b !errorlevel!
                 )
-            displayName: "Update scripts from snapshot"
+            displayName: "Update scripts from snapshot (ES5)"
             retryCountOnTaskFailure: 5
 
           - script: |
@@ -852,7 +1102,7 @@ jobs:
             condition: not(canceled())
             inputs:
                 targetPath: "$(Build.SourcesDirectory)\\..\\BabylonNativeNightlyPlayground\\Results"
-                artifact: "native-rendered-pictures"
+                artifact: "native-rendered-pictures-$(System.JobAttempt)"
                 publishLocation: "pipeline"
 
           - task: PublishPipelineArtifact@1
@@ -860,7 +1110,7 @@ jobs:
             condition: failed()
             inputs:
                 targetPath: "$(Build.SourcesDirectory)\\..\\BabylonNativeNightlyPlayground\\Errors"
-                artifact: "native-error-pictures"
+                artifact: "native-error-pictures-$(System.JobAttempt)"
                 publishLocation: "pipeline"
 
     # ============================================================================
@@ -884,14 +1134,16 @@ jobs:
             fetchTags: false
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                version: "22.x"
+                version: "24.x"
 
-          - script: npm install
-            displayName: "npm install"
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "npm ci"
             retryCountOnTaskFailure: 1
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
@@ -951,71 +1203,32 @@ jobs:
     # ============================================================================
     # MEMORY LEAK TESTS
     # Depends on: Build, FormatLint
-    # Runs memlab (Puppeteer/Chromium) on the CI agent — heap snapshots require
-    # local Chrome DevTools Protocol access, so BrowserStack is not viable here.
-    # Non-blocking: failures do not fail the overall pipeline.
+    # Split into two parallel jobs (ci + packages suites) — see
+    # templates/memory-leak-job.yml. Each runs memlab locally (BrowserStack is
+    # not viable for heap snapshots) and is non-blocking. Running them in
+    # parallel instead of sequentially shortens the post-Build critical-path
+    # tail. UnitTests was moved out of "wave 2", so adding one job here keeps
+    # the peak parallel jobs per PR at <= 8.
     # ============================================================================
-    - job: MemoryLeakTests
-      displayName: "Memory leak tests"
-      dependsOn:
-          - Build
-          - FormatLint
-      continueOnError: true
-      timeoutInMinutes: 45
-      steps:
-          - checkout: self
-            clean: true
-            fetchTags: false
+    - template: templates/memory-leak-job.yml
+      parameters:
+          jobName: MemoryLeakTestsCI
+          displayName: "Memory leak tests (ci suite)"
+          npmScript: "test:memory-leaks"
+          suiteLabel: "ci suite"
+          # First-class PR-facing suite: always posts a single results comment.
+          alwaysComment: true
 
-          - task: UseNode@1
-            displayName: "Use Node 22.x"
-            continueOnError: true
-            retryCountOnTaskFailure: 1
-            inputs:
-                version: "22.x"
-
-          - script: npm install
-            displayName: "npm install"
-            retryCountOnTaskFailure: 1
-
-          - script: npm run test:memory-leaks -- --no-fail-fast
-            displayName: "Run memory leak tests (ci suite)"
-            continueOnError: true
-            env:
-                CDN_BASE_URL: "$(SNAPSHOT_CDN_URL)/$(BuildName)"
-                MEMLEAK_COMMENT_FILE: "$(Build.ArtifactStagingDirectory)/memleak-comment.md"
-
-          - script: npm run test:memory-leaks:packages -- --no-fail-fast
-            displayName: "Run memory leak tests (packages suite)"
-            continueOnError: true
-            env:
-                CDN_BASE_URL: "$(SNAPSHOT_CDN_URL)/$(BuildName)"
-                MEMLEAK_COMMENT_FILE: "$(Build.ArtifactStagingDirectory)/memleak-comment.md"
-
-          - bash: |
-                if [ -f "$(Build.ArtifactStagingDirectory)/memleak-comment.md" ]; then
-                    COMMENT=$(cat "$(Build.ArtifactStagingDirectory)/memleak-comment.md")
-                    COMMENT="${COMMENT//'%'/'%25'}"
-                    COMMENT="${COMMENT//$'\n'/'%0A'}"
-                    COMMENT="${COMMENT//$'\r'/'%0D'}"
-                    echo "##vso[task.setvariable variable=MEMLEAK_COMMENT]$COMMENT"
-                    echo "##vso[task.setvariable variable=HAS_MEMLEAK_COMMENT]true"
-                else
-                    echo "No memory leak comment file found"
-                    echo "##vso[task.setvariable variable=HAS_MEMLEAK_COMMENT]false"
-                fi
-            displayName: "Read memory leak comment"
-            condition: succeededOrFailed()
-
-          - task: GitHubComment@0
-            displayName: "Post memory leak results"
-            condition: and(succeededOrFailed(), eq(variables['HAS_MEMLEAK_COMMENT'], 'true'))
-            continueOnError: true
-            inputs:
-                gitHubConnection: "$(GITHUB_SERVICE_CONNECTION)"
-                repositoryName: "$(Build.Repository.Name)"
-                comment: |
-                    $(MEMLEAK_COMMENT)
+    - template: templates/memory-leak-job.yml
+      parameters:
+          jobName: MemoryLeakTestsPackages
+          displayName: "Memory leak tests (packages suite)"
+          npmScript: "test:memory-leaks:packages"
+          suiteLabel: "packages suite"
+          # Secondary suite: stays silent only on a clean pass, and still
+          # comments on any leak or runner error, so the common (clean) case
+          # keeps the PR to a single memory-leak comment without hiding failures.
+          alwaysComment: false
 
     # ============================================================================
     # VIEWER TESTS
@@ -1027,17 +1240,22 @@ jobs:
           - template: templates/checkout-with-tag-override.yml
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             continueOnError: true
             retryCountOnTaskFailure: 1
             inputs:
-                version: "22.x"
+                version: "24.x"
+
+          - template: templates/cache-steps.yml
+            parameters:
+                playwright: true
 
           - task: Npm@1
-            displayName: "npm install"
+            displayName: "npm ci"
             retryCountOnTaskFailure: 1
             inputs:
-                command: install
+                command: custom
+                customCommand: "ci"
 
           - task: Npm@1
             displayName: "npm build"
@@ -1060,7 +1278,7 @@ jobs:
 
     # ============================================================================
     # DEPLOY
-    # Depends on: Build, UnitTests, VisualizationWebGL2, ES6,
+    # Depends on: Build, UnitTests, VisualizationWebGL2, ES6, ES6Tools,
     #             VisualizationWebGPU, InteractionTests
     # Only runs on master/preview branch for Manual/ResourceTrigger/Schedule/
     # BuildCompletion builds
@@ -1072,6 +1290,7 @@ jobs:
           - UnitTests
           - VisualizationWebGL2
           - ES6
+          - ES6Tools
           - VisualizationWebGPU
           - InteractionTests
       condition: >-
@@ -1095,20 +1314,22 @@ jobs:
             displayName: "Prepare download directory"
 
           - script: |
-                curl "$(SNAPSHOT_CDN_URL)/$(BuildName)/cdnSnapshot.zip" -o snapshot.zip
+                set -euo pipefail
 
-                curl $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
+                curl --fail-with-body --silent --show-error "$(SNAPSHOT_CDN_URL)/$(BuildName)/cdnSnapshot.zip" -o snapshot.zip
+
+                curl --fail-with-body --silent --show-error $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
                   -H "Content-Type: multipart/form-data" \
                   -H "Authorization: Bearer $(DEPLOY_TOKEN)" \
                   -F "path=cdn/$(Build.SourceBranchName)" \
                   -F "storageAccount=$(SNAPSHOTS_STORAGE_ACCOUNT)" \
                   -F "zip=@snapshot.zip"
 
-                curl "$(SNAPSHOT_CDN_URL)/$(BuildName)/fileSizes.json" -o fileSizes.json
+                curl --fail-with-body --silent --show-error "$(SNAPSHOT_CDN_URL)/$(BuildName)/fileSizes.json" -o fileSizes.json
 
                 zip ./fileSize.zip fileSizes.json
 
-                curl $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
+                curl --fail-with-body --silent --show-error $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
                   -H "Content-Type: multipart/form-data" \
                   -H "Authorization: Bearer $(DEPLOY_TOKEN)" \
                   -F "path=cdn/$(Build.SourceBranchName)" \
@@ -1117,8 +1338,10 @@ jobs:
             displayName: "Update CDN"
 
           - script: |
-                # Async purge: don't block CI on the CDN purge completing.
-                curl "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_PURGE)?endpoint=$(CDN_ENDPOINT_CDN)&profileName=$(CDN_PROFILE_CDN)&wait=false" -i -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+                set -euo pipefail
 
-                curl "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_PURGE)?endpoint=$(CDN_ENDPOINT_PREVIEW_CDN)&profileName=$(CDN_PROFILE_CDN)&wait=false" -i -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+                # Omitting wait selects the deployment server's non-blocking path.
+                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_PURGE)?endpoint=$(CDN_ENDPOINT_CDN)&profileName=$(CDN_PROFILE_CDN)" -i -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+
+                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_PURGE)?endpoint=$(CDN_ENDPOINT_PREVIEW_CDN)&profileName=$(CDN_PROFILE_CDN)" -i -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
             displayName: "Purge CDN"

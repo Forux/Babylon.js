@@ -2,7 +2,7 @@ import { type Nullable } from "../types";
 import { type Scene } from "../scene";
 import { serialize, expandToProperty, serializeAsTexture } from "../Misc/decorators";
 import { type BaseTexture } from "../Materials/Textures/baseTexture";
-import { Vector4 } from "../Maths/math.vector";
+import { Vector4 } from "../Maths/math.vector.pure";
 import { type Effect } from "../Materials/effect";
 import { EngineStore } from "../Engines/engineStore";
 import { SerializationHelper } from "../Misc/decorators.serialization";
@@ -75,7 +75,7 @@ export class BakedVertexAnimationManager implements IBakedVertexAnimationManager
      */
     @serializeAsTexture()
     @expandToProperty("_markSubMeshesAsAttributesDirty")
-    public texture: Nullable<BaseTexture>;
+    public accessor texture: Nullable<BaseTexture>;
 
     private _isEnabled = true;
     /**
@@ -83,7 +83,7 @@ export class BakedVertexAnimationManager implements IBakedVertexAnimationManager
      */
     @serialize()
     @expandToProperty("_markSubMeshesAsAttributesDirty")
-    public isEnabled = true;
+    public accessor isEnabled = true;
 
     /**
      * The animation parameters for the mesh. See setAnimationParameters()

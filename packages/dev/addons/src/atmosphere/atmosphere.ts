@@ -1,31 +1,33 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { type AbstractEngine } from "core/Engines/abstractEngine";
+import { type AbstractEngine } from "core/Engines/abstractEngine.pure";
 import { AtmospherePBRMaterialPlugin } from "./atmospherePBRMaterialPlugin";
 import { AtmospherePerCameraVariables } from "./atmospherePerCameraVariables";
 import { AtmospherePhysicalProperties } from "./atmospherePhysicalProperties";
-import { type BaseTexture } from "core/Materials/Textures/baseTexture";
-import { type Camera } from "core/Cameras/camera";
-import { Color3 } from "core/Maths/math.color";
+import { type BaseTexture } from "core/Materials/Textures/baseTexture.pure";
+import { type Camera } from "core/Cameras/camera.pure";
+import { Color3 } from "core/Maths/math.color.pure";
 import { Constants } from "core/Engines/constants";
 import { type DeepImmutable, type Nullable } from "core/types";
 import { DiffuseSkyIrradianceLut } from "./diffuseSkyIrradianceLut";
-import { type DirectionalLight } from "core/Lights/directionalLight";
-import { type Effect } from "core/Materials/effect";
-import { EffectRenderer, EffectWrapper } from "core/Materials/effectRenderer";
+import { type DirectionalLight } from "core/Lights/directionalLight.pure";
+import { type Effect } from "core/Materials/effect.pure";
+import { EffectRenderer, EffectWrapper } from "core/Materials/effectRenderer.pure";
 import { type IAtmosphereOptions } from "./atmosphereOptions";
 import { type IColor3Like, type IVector3Like } from "core/Maths/math.like";
-import { type IDisposable, type Scene } from "core/scene";
-import { Observable, type Observer } from "core/Misc/observable";
-import { RegisterMaterialPlugin, UnregisterMaterialPlugin } from "core/Materials/materialPluginManager";
+import { type IDisposable, type Scene } from "core/scene.pure";
+import { Observable, type Observer } from "core/Misc/observable.pure";
+import { RegisterEnginesExtensionsEngineRenderTarget } from "core/Engines/Extensions/engine.renderTarget.pure";
+import { RegisterEngineUniformBuffer } from "core/Engines/Extensions/engine.uniformBuffer.pure";
+import { RegisterMaterialPlugin, UnregisterMaterialPlugin } from "core/Materials/materialPluginManager.pure";
 import { type RenderingGroupInfo } from "core/Rendering/renderingManager";
-import { RenderTargetTexture, type RenderTargetTextureOptions } from "core/Materials/Textures/renderTargetTexture";
+import { RenderTargetTexture, type RenderTargetTextureOptions } from "core/Materials/Textures/renderTargetTexture.pure";
 import { type RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { TransmittanceLut } from "./transmittanceLut";
 import { UniformBuffer } from "core/Materials/uniformBuffer";
-import { Vector3 } from "core/Maths/math.vector";
+import { Vector3 } from "core/Maths/math.vector.pure";
 
 const MaterialPlugin = "atmo-pbr";
 
@@ -122,6 +124,8 @@ export class Atmosphere implements IDisposable {
      * The unique ID of this atmosphere instance.
      */
     public readonly uniqueId = UniqueId++;
+
+    private readonly _materialPluginName = `${MaterialPlugin}-${this.uniqueId}`;
 
     /**
      * Called after the atmosphere variables have been updated for the specified camera.
@@ -667,6 +671,9 @@ export class Atmosphere implements IDisposable {
         lights: DirectionalLight[],
         options?: IAtmosphereOptions
     ) {
+        RegisterEngineUniformBuffer();
+        RegisterEnginesExtensionsEngineRenderTarget();
+
         const engine = (this._engine = scene.getEngine());
 
         if (!engine.isWebGPU && engine.version < 2) {
@@ -820,15 +827,53 @@ export class Atmosphere implements IDisposable {
         // Registers a material plugin which will allow common materials to sample the atmosphere environment maps e.g.,
         // sky view LUT for glossy reflections and diffuse sky illiminance LUT for irradiance.
         // It also handles aerial perspective application when Atmosphere is not provided with a depth texture.
-        UnregisterMaterialPlugin(MaterialPlugin);
-        RegisterMaterialPlugin(MaterialPlugin, (material) => {
-            if (material.getClassName() === "PBRMaterial") {
+        // The registration is global (every material created afterwards, in any engine or scene, is offered to the
+        // factory), so the factory only attaches the plugin to materials of this atmosphere's scene. Each instance
+        // registers under its own name, so atmospheres in other scenes keep their factories, and dispose() removes
+        // only this one's. With more than one atmosphere in a scene, the first factory to run attaches its plugin and
+        // the others skip the material: a second plugin would activate itself before the manager rejected its
+        // duplicate name, and its shader code would be injected alongside the first's.
+        RegisterMaterialPlugin(this._materialPluginName, (material) => {
+            if (material.getClassName() === "PBRMaterial" && material.getScene() === this.scene && !material.pluginManager?.getPlugin("AtmospherePBRMaterialPlugin")) {
                 return new AtmospherePBRMaterialPlugin(material, this, this.depthTexture === null);
             }
             return null;
         });
 
+        // Eagerly start loading the atmosphere material-plugin shader includes now, before any atmosphere-enabled
+        // material exists, so that dynamically created meshes are far more likely to render in their creation frame.
+        // Errors are swallowed here (best-effort): the plugin's isReadyForSubMesh owns retry and logging.
+        void this._eagerlyPreloadMaterialPluginShaderIncludesAsync();
+
         scene.addIsReadyCheck(this);
+    }
+
+    /**
+     * Fire-and-forget wrapper around {@link preloadMaterialPluginShaderIncludesAsync} used during construction.
+     * Swallows failures so a rejected preload does not surface as an unhandled promise rejection; the plugin's
+     * `isReadyForSubMesh` already retries and logs on failure.
+     * @returns A promise that always resolves.
+     */
+    private async _eagerlyPreloadMaterialPluginShaderIncludesAsync(): Promise<void> {
+        try {
+            await this.preloadMaterialPluginShaderIncludesAsync();
+        } catch {
+            // Intentionally ignored; readiness is re-attempted (with logging/backoff) from isReadyForSubMesh.
+        }
+    }
+
+    /**
+     * Preloads the shader includes used by the atmosphere PBR material plugin so that atmosphere-enabled
+     * materials can render in their creation frame with no delay. The plugin registers these includes lazily
+     * (to keep the module tree-shakeable), so without a preload the very first atmosphere material may skip a
+     * frame while they load. Await this before creating meshes that must render immediately. Safe to call
+     * multiple times.
+     * @returns A promise that resolves once the includes are registered.
+     */
+    public async preloadMaterialPluginShaderIncludesAsync(): Promise<void> {
+        const engine = this.scene.getEngine();
+        const shaderLanguage = engine.isWebGPU && !EffectWrapper.ForceGLSL ? ShaderLanguage.WGSL : ShaderLanguage.GLSL;
+        await AtmospherePBRMaterialPlugin.PreloadShaderIncludesAsync(shaderLanguage);
     }
 
     /**
@@ -876,7 +921,7 @@ export class Atmosphere implements IDisposable {
         this._effectRenderer = null;
         this._atmosphereUniformBufferAsArray.length = 0;
 
-        UnregisterMaterialPlugin(MaterialPlugin);
+        UnregisterMaterialPlugin(this._materialPluginName);
     }
 
     /**

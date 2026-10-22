@@ -52,7 +52,7 @@ import { ShaderLanguage } from "../Materials/shaderLanguage";
 import { InternalTexture, InternalTextureSource } from "../Materials/Textures/internalTexture";
 import { _ConcatenateShader, _GetGlobalDefines } from "./abstractEngine.functions";
 import { resetCachedPipeline } from "core/Materials/effect.functions";
-import { HasStencilAspect, IsDepthTexture } from "core/Materials/Textures/textureHelper.functions";
+import { HasStencilAspect, IsDepthTexture, IsIntegerTextureFormat, IsUnsignedIntegerTextureType } from "core/Materials/Textures/textureHelper.functions";
 import { AlphaState } from "../States/alphaCullingState";
 
 /**
@@ -113,6 +113,7 @@ export interface EngineOptions extends AbstractEngineOptions, WebGLContextAttrib
 export class ThinEngine extends AbstractEngine {
     private static _TempClearColorUint32 = /*#__PURE__*/ new Uint32Array(4);
     private static _TempClearColorInt32 = /*#__PURE__*/ new Int32Array(4);
+    private static _TempClearColorFloat32 = /*#__PURE__*/ new Float32Array(4);
 
     /** Use this array to turn off some WebGL2 features on known buggy browsers version */
     public static ExceptionList = [
@@ -190,6 +191,8 @@ export class ThinEngine extends AbstractEngine {
     public _gl: WebGL2RenderingContext;
     /** @internal */
     public _webGLVersion = 1.0;
+    /** @internal */
+    public _integerMRTAttachmentsMask = 0;
 
     /** @internal */
     public _glSRGBExtensionValues: {
@@ -226,6 +229,7 @@ export class ThinEngine extends AbstractEngine {
     private _currentBufferPointers = new Array<BufferPointer>();
     private _currentInstanceLocations = new Array<number>();
     private _currentInstanceBuffers = new Array<DataBuffer>();
+    private _cachedVertexBuffersSetInstanceDivisors = false;
     private _textureUnits: Int32Array;
 
     /** @internal */
@@ -242,17 +246,6 @@ export class ThinEngine extends AbstractEngine {
 
     protected get _supportsHardwareTextureRescaling() {
         return false;
-    }
-
-    protected _framebufferDimensionsObject: Nullable<{ framebufferWidth: number; framebufferHeight: number }>;
-
-    /**
-     * sets the object from which width and height will be taken from when getting render width and height
-     * Will fallback to the gl object
-     * @param dimensions the framebuffer width and height that will be used.
-     */
-    public set framebufferDimensionsObject(dimensions: Nullable<{ framebufferWidth: number; framebufferHeight: number }>) {
-        this._framebufferDimensionsObject = dimensions;
     }
 
     /**
@@ -812,7 +805,7 @@ export class ThinEngine extends AbstractEngine {
 
         // Depth buffer
         this._depthCullingState.depthTest = true;
-        this._depthCullingState.depthFunc = this._gl.LEQUAL;
+        this._depthCullingState.depthFunc = this.useReverseDepthBuffer ? this._gl.GEQUAL : this._gl.LEQUAL;
         this._depthCullingState.depthMask = true;
 
         // Texture maps
@@ -965,14 +958,9 @@ export class ThinEngine extends AbstractEngine {
             let setBackBufferColor = true;
             if (this._currentRenderTarget) {
                 const textureFormat = this._currentRenderTarget.texture?.format;
-                if (
-                    textureFormat === Constants.TEXTUREFORMAT_RED_INTEGER ||
-                    textureFormat === Constants.TEXTUREFORMAT_RG_INTEGER ||
-                    textureFormat === Constants.TEXTUREFORMAT_RGB_INTEGER ||
-                    textureFormat === Constants.TEXTUREFORMAT_RGBA_INTEGER
-                ) {
+                if (textureFormat !== undefined && IsIntegerTextureFormat(textureFormat)) {
                     const textureType = this._currentRenderTarget.texture?.type;
-                    if (textureType === Constants.TEXTURETYPE_UNSIGNED_INTEGER || textureType === Constants.TEXTURETYPE_UNSIGNED_SHORT) {
+                    if (textureType !== undefined && IsUnsignedIntegerTextureType(textureType)) {
                         ThinEngine._TempClearColorUint32[0] = color.r * 255;
                         ThinEngine._TempClearColorUint32[1] = color.g * 255;
                         ThinEngine._TempClearColorUint32[2] = color.b * 255;
@@ -1010,6 +998,38 @@ export class ThinEngine extends AbstractEngine {
             mode |= this._gl.STENCIL_BUFFER_BIT;
         }
         this._gl.clear(mode);
+    }
+
+    /**
+     * Clears one color attachment using the operation required by its texture format.
+     * @param attachmentIndex The color attachment index.
+     * @param color The clear value.
+     * @param format The texture format.
+     * @param type The texture type.
+     * @internal
+     */
+    public _clearColorAttachment(attachmentIndex: number, color: IColor4Like, format: number, type: number): void {
+        if (IsIntegerTextureFormat(format)) {
+            const unsigned = IsUnsignedIntegerTextureType(type);
+            const values = unsigned ? ThinEngine._TempClearColorUint32 : ThinEngine._TempClearColorInt32;
+
+            values[0] = color.r;
+            values[1] = color.g;
+            values[2] = color.b;
+            values[3] = color.a;
+            if (unsigned) {
+                this._gl.clearBufferuiv(this._gl.COLOR, attachmentIndex, values as Uint32Array);
+            } else {
+                this._gl.clearBufferiv(this._gl.COLOR, attachmentIndex, values as Int32Array);
+            }
+            return;
+        }
+
+        ThinEngine._TempClearColorFloat32[0] = color.r;
+        ThinEngine._TempClearColorFloat32[1] = color.g;
+        ThinEngine._TempClearColorFloat32[2] = color.b;
+        ThinEngine._TempClearColorFloat32[3] = color.a;
+        this._gl.clearBufferfv(this._gl.COLOR, attachmentIndex, ThinEngine._TempClearColorFloat32);
     }
 
     /**
@@ -1070,6 +1090,7 @@ export class ThinEngine extends AbstractEngine {
             this._resolveAndGenerateMipMapsFramebuffer(this._currentRenderTarget);
         }
         this._currentRenderTarget = rtWrapper;
+        this._integerMRTAttachmentsMask = !rtWrapper.isMulti && rtWrapper.texture && IsIntegerTextureFormat(rtWrapper.texture.format) ? 1 : 0;
         this._bindUnboundFramebuffer(webglRtWrapper._framebuffer);
 
         const gl = this._gl;
@@ -1233,6 +1254,7 @@ export class ThinEngine extends AbstractEngine {
         const webglRtWrapper = texture as WebGLRenderTargetWrapper;
 
         this._currentRenderTarget = null;
+        this._integerMRTAttachmentsMask = 0;
         this._resolveAndGenerateMipMapsFramebuffer(texture, disableGenerateMipMaps);
 
         if (onBeforeUnbind) {
@@ -1577,6 +1599,7 @@ export class ThinEngine extends AbstractEngine {
                         if (!this._vaoRecordInProgress) {
                             this._currentInstanceLocations.push(order);
                             this._currentInstanceBuffers.push(buffer);
+                            this._cachedVertexBuffersSetInstanceDivisors = true;
                         }
                     }
                 }
@@ -1724,6 +1747,13 @@ export class ThinEngine extends AbstractEngine {
         }
         this._currentInstanceBuffers.length = 0;
         this._currentInstanceLocations.length = 0;
+
+        // The cached bindBuffers() binding set some of the divisors just reset: a later bindBuffers() call
+        // with the same buffers and effect must rebind instead of drawing with divisor 0.
+        if (this._cachedVertexBuffersSetInstanceDivisors) {
+            this._cachedVertexBuffersSetInstanceDivisors = false;
+            this._cachedVertexBuffers = null;
+        }
     }
 
     /**
@@ -2131,11 +2161,18 @@ export class ThinEngine extends AbstractEngine {
         context?: WebGLRenderingContext,
         transformFeedbackVaryings: Nullable<string[]> = null
     ): WebGLProgram {
+        this.onBeforeShaderCompilationObservable.notifyObservers(this);
+
         const stateObject = getStateObject(this._gl);
         // assure the state object is correct
         stateObject._contextWasLost = this._contextWasLost;
         stateObject.validateShaderPrograms = this.validateShaderPrograms;
-        return createShaderProgram(pipelineContext, vertexCode, fragmentCode, defines, context || this._gl, transformFeedbackVaryings);
+
+        const program = createShaderProgram(pipelineContext, vertexCode, fragmentCode, defines, context || this._gl, transformFeedbackVaryings);
+
+        this.onAfterShaderCompilationObservable.notifyObservers(this);
+
+        return program;
     }
 
     /**
@@ -2756,19 +2793,27 @@ export class ThinEngine extends AbstractEngine {
 
     // States
 
+    /** @internal */
+    public _applyColorWriteState(): void {
+        if (this._colorWriteChanged) {
+            this._colorWriteChanged = false;
+            const enable = this._colorWrite;
+            this._gl.colorMask(enable, enable, enable, enable);
+        }
+    }
+
     /**
      * Apply all cached states (depth, culling, stencil and alpha)
      */
     public applyStates() {
         this._depthCullingState.apply(this._gl);
         this._stencilStateComposer.apply(this._gl);
-        this._alphaState.apply(this._gl, this._currentRenderTarget && this._currentRenderTarget.textures ? this._currentRenderTarget.textures!.length : 1);
-
-        if (this._colorWriteChanged) {
-            this._colorWriteChanged = false;
-            const enable = this._colorWrite;
-            this._gl.colorMask(enable, enable, enable, enable);
-        }
+        this._alphaState.apply(
+            this._gl,
+            this._currentRenderTarget && this._currentRenderTarget.textures ? this._currentRenderTarget.textures.length : 1,
+            this._integerMRTAttachmentsMask
+        );
+        this._applyColorWriteState();
     }
 
     // Textures
@@ -4716,16 +4761,3 @@ interface TexImageParameters {
     format: number;
     type: number;
 }
-
-// #region GENERATED_SIDE_EFFECT_STUBS — do not edit, regenerate with `npm run generate:side-effect-stubs`
-import { _MissingSideEffect } from "../Misc/devTools";
-
-ThinEngine.prototype.startTimeQuery ??= _MissingSideEffect("ThinEngine", "startTimeQuery") as any;
-ThinEngine.prototype.endTimeQuery ??= _MissingSideEffect("ThinEngine", "endTimeQuery") as any;
-ThinEngine.prototype.createUniformBuffer ??= _MissingSideEffect("ThinEngine", "createUniformBuffer") as any;
-ThinEngine.prototype.createDynamicUniformBuffer ??= _MissingSideEffect("ThinEngine", "createDynamicUniformBuffer") as any;
-ThinEngine.prototype.updateUniformBuffer ??= _MissingSideEffect("ThinEngine", "updateUniformBuffer") as any;
-ThinEngine.prototype.bindUniformBuffer ??= _MissingSideEffect("ThinEngine", "bindUniformBuffer") as any;
-ThinEngine.prototype.bindUniformBufferBase ??= _MissingSideEffect("ThinEngine", "bindUniformBufferBase") as any;
-ThinEngine.prototype.bindUniformBlock ??= _MissingSideEffect("ThinEngine", "bindUniformBlock") as any;
-// #endregion GENERATED_SIDE_EFFECT_STUBS

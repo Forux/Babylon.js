@@ -53,7 +53,7 @@ export interface IObjectAccessor<GLTFTargetType = any, BabylonTargetType = any, 
     /**
      * @deprecated Use get instead
      */
-    getPropertyName?: Array<(target: GLTFTargetType) => string>;
+    getPropertyName?: Array<(target: GLTFTargetType, index?: number) => string>;
     /**
      * Set a new value to the property.
      * @param newValue the new value to set
@@ -126,6 +126,10 @@ export interface ISerializedFlowGraphConnection {
      */
     connectedPointIds: string[];
     /**
+     * Optional host-format metadata associated with this connection.
+     */
+    metadata?: any;
+    /**
      * The serialized default value of a data connection (set by the user for
      * unconnected inputs).  Only present on data connections.
      */
@@ -186,6 +190,10 @@ export interface ISerializedFlowGraph {
      * Optional unique identifier for the graph
      */
     uniqueId?: string;
+    /**
+     * Optional host-format metadata associated with the graph.
+     */
+    metadata?: any;
     /**
      * Contexts belonging to the flow graph
      */

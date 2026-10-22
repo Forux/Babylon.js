@@ -1,13 +1,13 @@
 import { Constants } from "../../Engines/constants";
 import { type AbstractEngine } from "../../Engines/abstractEngine";
 import { type Scene } from "../../scene";
-import { Matrix, Vector4 } from "../../Maths/math.vector";
-import { PostProcess, type PostProcessOptions } from "../../PostProcesses/postProcess";
+import { Matrix, Vector4 } from "../../Maths/math.vector.pure";
+import { PostProcess, type PostProcessOptions } from "../../PostProcesses/postProcess.pure";
 import { type IblShadowsRenderPipeline } from "./iblShadowsRenderPipeline";
 import { type Camera } from "../../Cameras/camera";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
-import { GeometryBufferRenderer } from "../../Rendering/geometryBufferRenderer";
-import { ProceduralTexture, type IProceduralTextureCreationOptions } from "core/Materials/Textures/Procedurals/proceduralTexture";
+import { GeometryBufferRenderer } from "../../Rendering/geometryBufferRenderer.pure";
+import { ProceduralTexture, type IProceduralTextureCreationOptions } from "core/Materials/Textures/Procedurals/proceduralTexture.pure";
 import { type CubeTexture } from "../../Materials/Textures/cubeTexture";
 import { Logger } from "../../Misc/logger";
 import { type EventState } from "../../Misc/observable";
@@ -142,10 +142,24 @@ export class _IblShadowsVoxelTracingPass {
         this._voxelDirectionBias = value;
     }
 
+    private _enabled: boolean = true;
+
     /**
      * Is the effect enabled
      */
-    public enabled: boolean = true;
+    public get enabled(): boolean {
+        return this._enabled;
+    }
+
+    public set enabled(value: boolean) {
+        this._enabled = value;
+        // _render() already gates on `enabled`, but also disable the underlying ProceduralTexture
+        // directly so it can't be rendered through any other path (e.g. Babylon's generic
+        // per-frame ProceduralTexture refresh loop) while the pass is toggled off.
+        if (this._outputTexture) {
+            this._outputTexture.isEnabled = value;
+        }
+    }
 
     /**
      * The number of directions to sample for the voxel tracing.
@@ -230,6 +244,22 @@ export class _IblShadowsVoxelTracingPass {
         return this._coloredShadows;
     }
     private _coloredShadows: boolean = false;
+
+    /**
+     * Maximum number of translucent voxels a shadow ray roulettes through before it is treated as
+     * unoccluded. Higher values converge more accurately at extra cost. Applied via a shader define.
+     */
+    public set maxVoxelRouletteTests(value: number) {
+        // Becomes a shader define, so keep it a finite integer in [1, 4096]; ignore non-finite input.
+        if (!Number.isFinite(value)) {
+            return;
+        }
+        this._maxVoxelRouletteTests = Math.min(4096, Math.max(1, Math.floor(value)));
+    }
+    public get maxVoxelRouletteTests(): number {
+        return this._maxVoxelRouletteTests;
+    }
+    private _maxVoxelRouletteTests: number = 16;
 
     private _debugVoxelMarchEnabled: boolean = false;
     private _debugPassPP: PostProcess;
@@ -346,6 +376,8 @@ export class _IblShadowsVoxelTracingPass {
         if (this._scene.geometryBufferRenderer?.normalsAreUnsigned) {
             defines += "#define WORLD_NORMAL_UNSIGNED\n";
         }
+        // _maxVoxelRouletteTests is normalized to a finite integer in [1, 4096] by its setter.
+        defines += `#define MAX_VOXEL_ROULETTE_TESTS ${this._maxVoxelRouletteTests}\n`;
         return defines;
     }
 

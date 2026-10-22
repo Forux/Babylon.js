@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { type Engine, NullEngine } from "core/Engines";
 import { type FlowGraph, type FlowGraphContext, FlowGraphCoordinator, FlowGraphGetVariableBlock } from "core/FlowGraph";
 import { FlowGraphSetVariableBlock } from "core/FlowGraph/Blocks/Execution/flowGraphSetVariableBlock";
+import { FlowGraphConstantBlock } from "core/FlowGraph/Blocks/Data/flowGraphConstantBlock";
+import { TransformNode } from "core/Meshes/transformNode";
 import { Scene } from "core/scene";
 import { Vector2, Vector3 } from "core/Maths/math.vector";
 import { Color3, Color4 } from "core/Maths/math.color";
@@ -21,6 +23,8 @@ import {
     BuildFromComponents,
     GetDefaultValueForType,
     InferVariableType,
+    InferVariableTypesFromBlocks,
+    SetVariableAuthoringValue,
     type VariableTypeName,
 } from "flow-graph-editor/variableUtils";
 import { CONSTRUCTOR_CONFIG } from "flow-graph-editor/graphSystem/properties/constructorConfigRegistry";
@@ -50,6 +54,128 @@ describe("Flow Graph Variable Utils", () => {
     afterEach(() => {
         scene.dispose();
         engine.dispose();
+    });
+
+    it("records explicit KHR variable edits separately from mutable runtime state", () => {
+        flowGraph.metadata = {
+            khrInteractivity: {
+                graphIndex: 0,
+                specificationCommit: "test",
+                source: {
+                    types: [{ signature: "int" }],
+                    variables: [{ type: 0, value: [1] }],
+                },
+            },
+        };
+
+        flowGraphContext.setVariable("staticVariable_0", 2);
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableValues).toBeUndefined();
+
+        SetVariableAuthoringValue(flowGraph, flowGraphContext, "staticVariable_0", 3);
+        expect(flowGraphContext.getVariable("staticVariable_0")).toBe(3);
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableValues).toEqual({ 0: [3] });
+    });
+
+    it("preserves custom multi-component KHR variable edits as a flat array", () => {
+        flowGraph.metadata = {
+            khrInteractivity: {
+                graphIndex: 0,
+                specificationCommit: "test",
+                source: {
+                    types: [{ signature: "custom" }],
+                    variables: [{ type: 0, value: [1, 2] }],
+                },
+            },
+        };
+        flowGraphContext.setVariable("staticVariable_0", [1, 2]);
+
+        const edited = ParseVariableValue(FormatVariableValue(flowGraphContext.getVariable("staticVariable_0")), flowGraphContext.getVariable("staticVariable_0"));
+        SetVariableAuthoringValue(flowGraph, flowGraphContext, "staticVariable_0", edited);
+
+        expect(edited).toEqual([1, 2]);
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableValues).toEqual({ 0: [1, 2] });
+    });
+
+    it("records explicit KHR variable type edits", () => {
+        flowGraph.metadata = {
+            khrInteractivity: {
+                graphIndex: 0,
+                specificationCommit: "test",
+                source: {
+                    types: [{ signature: "int" }],
+                    variables: [{ type: 0, value: [1] }],
+                },
+            },
+        };
+        flowGraphContext.setVariableType("staticVariable_0", "number");
+
+        SetVariableAuthoringValue(flowGraph, flowGraphContext, "staticVariable_0", 2);
+
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableTypes).toEqual({ 0: "number" });
+    });
+
+    it("records scene-object edits for canonical ref variables", () => {
+        flowGraph.metadata = {
+            khrInteractivity: {
+                graphIndex: 0,
+                specificationCommit: "test",
+                source: {
+                    types: [{ signature: "ref" }],
+                    variables: [{ type: 0, value: ["/nodes/0"] }],
+                },
+            },
+        };
+        const node = new TransformNode("selected", scene);
+        flowGraphContext.setVariableType("staticVariable_0", "TransformNode");
+
+        SetVariableAuthoringValue(flowGraph, flowGraphContext, "staticVariable_0", node);
+
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableTypes).toEqual({ 0: "TransformNode" });
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableValues).toEqual({ 0: [node] });
+    });
+
+    it("records an empty ref when a primitive KHR variable changes to a scene-object type", () => {
+        flowGraph.metadata = {
+            khrInteractivity: {
+                graphIndex: 0,
+                specificationCommit: "test",
+                source: {
+                    types: [{ signature: "float" }],
+                    variables: [{ type: 0, value: [1] }],
+                },
+            },
+        };
+        flowGraphContext.setVariableType("staticVariable_0", "TransformNode");
+
+        SetVariableAuthoringValue(flowGraph, flowGraphContext, "staticVariable_0", undefined);
+
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableTypes).toEqual({ 0: "TransformNode" });
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableValues).toEqual({ 0: [""] });
+    });
+
+    it("records unsupported structural edits to imported KHR variables", () => {
+        flowGraph.metadata = {
+            khrInteractivity: {
+                graphIndex: 0,
+                specificationCommit: "test",
+                source: {
+                    types: [{ signature: "float" }],
+                    variables: [{ type: 0, value: [1] }],
+                },
+            },
+        };
+        flowGraphContext.setVariable("staticVariable_0", 1);
+
+        SetVariableAuthoringValue(flowGraph, flowGraphContext, "newVariable", 0);
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableStructureChanged).toBe(true);
+
+        flowGraph.metadata.khrInteractivity.authoredVariableStructureChanged = false;
+        RenameVariable(flowGraph, "staticVariable_0", "renamed");
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableStructureChanged).toBe(true);
+
+        flowGraph.metadata.khrInteractivity.authoredVariableStructureChanged = false;
+        DeleteVariable(flowGraph, "renamed");
+        expect(flowGraph.metadata.khrInteractivity.authoredVariableStructureChanged).toBe(true);
     });
 
     // --------------------------------------------------------
@@ -393,8 +519,18 @@ describe("Flow Graph Variable Utils", () => {
             expect(result.endsWith("...")).toBe(true);
         });
 
-        it("formats arrays via their toString", () => {
-            expect(FormatVariableValue([1, 2, 3])).toBe("1,2,3");
+        it("formats arrays as editable JSON", () => {
+            expect(FormatVariableValue([1, 2, 3])).toBe("[1,2,3]");
+        });
+
+        it("handles circular arrays gracefully", () => {
+            const array: any[] = [];
+            array.push(array);
+            expect(FormatVariableValue(array)).toBe("[object]");
+        });
+
+        it("handles arrays containing BigInt gracefully", () => {
+            expect(FormatVariableValue([1n])).toBe("[object]");
         });
 
         it("handles circular references gracefully", () => {
@@ -764,6 +900,75 @@ describe("Flow Graph Variable Utils", () => {
         it("returns any for objects with unrecognized className", () => {
             const obj = { getClassName: () => "SomeUnknownType" };
             expect(InferVariableType(obj)).toBe("any");
+        });
+    });
+
+    // --------------------------------------------------------
+    // inferVariableTypesFromBlocks
+    // --------------------------------------------------------
+    describe("inferVariableTypesFromBlocks", () => {
+        it("returns an empty map when there are no SetVariable blocks", () => {
+            flowGraph.addBlock(new FlowGraphGetVariableBlock({ variable: "x" }));
+            expect(InferVariableTypesFromBlocks(flowGraph).size).toBe(0);
+        });
+
+        it("infers a type from the value input's literal default", () => {
+            const set = new FlowGraphSetVariableBlock({ variable: "score" });
+            flowGraph.addBlock(set);
+            (set.getDataInput("value") as unknown as { _defaultValue: unknown })._defaultValue = 42;
+
+            const types = InferVariableTypesFromBlocks(flowGraph);
+            expect(types.get("score")).toBe("number");
+        });
+
+        it("infers a boolean type from a literal default", () => {
+            const set = new FlowGraphSetVariableBlock({ variable: "active" });
+            flowGraph.addBlock(set);
+            (set.getDataInput("value") as unknown as { _defaultValue: unknown })._defaultValue = false;
+
+            const types = InferVariableTypesFromBlocks(flowGraph);
+            expect(types.get("active")).toBe("boolean");
+        });
+
+        it("infers a type from the connected source output's rich type", () => {
+            const constant = new FlowGraphConstantBlock<number>({ value: 7 });
+            const set = new FlowGraphSetVariableBlock({ variable: "lives" });
+            flowGraph.addBlock(constant);
+            flowGraph.addBlock(set);
+            constant.output.connectTo(set.getDataInput("value")!);
+
+            const types = InferVariableTypesFromBlocks(flowGraph);
+            expect(types.get("lives")).toBe("number");
+        });
+
+        it("infers types for each variable of a multi-variable SetVariable block", () => {
+            const set = new FlowGraphSetVariableBlock({ variables: ["a", "b"] });
+            flowGraph.addBlock(set);
+            (set.getDataInput("a") as unknown as { _defaultValue: unknown })._defaultValue = "hello";
+            (set.getDataInput("b") as unknown as { _defaultValue: unknown })._defaultValue = true;
+
+            const types = InferVariableTypesFromBlocks(flowGraph);
+            expect(types.get("a")).toBe("string");
+            expect(types.get("b")).toBe("boolean");
+        });
+
+        it("omits variables whose type cannot be deduced", () => {
+            const set = new FlowGraphSetVariableBlock({ variable: "mystery" });
+            flowGraph.addBlock(set);
+
+            const types = InferVariableTypesFromBlocks(flowGraph);
+            expect(types.has("mystery")).toBe(false);
+        });
+
+        it("infers a Vector3 from the connected source output", () => {
+            const constant = new FlowGraphConstantBlock<Vector3>({ value: new Vector3(1, 2, 3) });
+            const set = new FlowGraphSetVariableBlock({ variable: "position" });
+            flowGraph.addBlock(constant);
+            flowGraph.addBlock(set);
+            constant.output.connectTo(set.getDataInput("value")!);
+
+            const types = InferVariableTypesFromBlocks(flowGraph);
+            expect(types.get("position")).toBe("Vector3");
         });
     });
 });

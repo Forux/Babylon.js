@@ -1,6 +1,6 @@
 import { Curve3 } from "../Maths/math.path";
-import { VertexBuffer } from "../Buffers/buffer";
-import { TmpVectors, Vector3 } from "../Maths/math.vector";
+import { VertexBuffer } from "../Buffers/buffer.pure";
+import { TmpVectors, Vector3 } from "../Maths/math.vector.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { type IFontData, CreateTextShapePaths } from "../Meshes/Builders/textBuilder";
 import { type FloatArray, type IndicesArray } from "../types";
@@ -8,7 +8,7 @@ import { type GreasedLinePoints, type GreasedLinePointsOptions } from "../Meshes
 import { type Color3 } from "../Maths/math.color";
 import { RawTexture } from "../Materials/Textures/rawTexture";
 import { type Scene } from "../scene";
-import { Engine } from "../Engines/engine";
+import { Engine } from "../Engines/engine.pure";
 import { GreasedLineMaterialDefaults } from "../Materials/GreasedLine/greasedLineMaterialDefaults";
 
 /**
@@ -232,7 +232,7 @@ export class GreasedLineTools {
     public static GetPointsCountInfo(points: number[][]): { total: number; counts: number[] } {
         const counts = new Array(points.length);
         let total = 0;
-        for (let n = points.length; n--; ) {
+        for (let n = points.length; n--;) {
             counts[n] = points[n].length / 3;
             total += counts[n];
         }
@@ -414,7 +414,7 @@ export class GreasedLineTools {
         const s = (lengthVisibilityRatio - sumSegmentLengths) / lineSegments[segmentIndex].length;
 
         lineSegments[segmentIndex].point2.subtractToRef(lineSegments[segmentIndex].point1, TmpVectors.Vector3[0]);
-        TmpVectors.Vector3[1] = TmpVectors.Vector3[0].multiplyByFloats(s, s, s);
+        TmpVectors.Vector3[0].scaleToRef(s, TmpVectors.Vector3[1]);
         if (!localSpace) {
             TmpVectors.Vector3[1].addInPlace(lineSegments[segmentIndex].point1);
         }

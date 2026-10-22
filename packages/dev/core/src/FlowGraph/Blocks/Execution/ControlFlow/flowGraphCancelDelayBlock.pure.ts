@@ -10,7 +10,16 @@ import { type FlowGraphSignalConnection } from "../../../flowGraphSignalConnecti
 import { FlowGraphBlockNames } from "../../flowGraphBlockNames";
 import { type FlowGraphInteger } from "core/FlowGraph/CustomTypes/flowGraphInteger.pure";
 import { getNumericValue } from "core/FlowGraph/utils";
+import { MarkDelayInactive } from "core/FlowGraph/flowGraphDelayRegistry";
 import { RegisterClass } from "core/Misc/typeStore";
+
+/**
+ * Configuration for the cancel delay block.
+ */
+export interface IFlowGraphCancelDelayBlockConfiguration extends IFlowGraphBlockConfiguration {
+    /** Whether invalid delay indices are ignored while still activating out. Defaults to false. */
+    ignoreInvalidDelay?: boolean;
+}
 
 /**
  * This block cancels a delay that was previously scheduled.
@@ -21,22 +30,33 @@ export class FlowGraphCancelDelayBlock extends FlowGraphExecutionBlockWithOutSig
      */
     public readonly delayIndex: FlowGraphDataConnection<FlowGraphInteger>;
 
-    constructor(config?: IFlowGraphBlockConfiguration) {
+    /**
+     * Creates a delay cancellation block.
+     * @param config optional invalid-index handling
+     */
+    constructor(config?: IFlowGraphCancelDelayBlockConfiguration) {
         super(config);
         this.delayIndex = this.registerDataInput("delayIndex", RichTypeFlowGraphInteger);
     }
 
     public _execute(context: FlowGraphContext, _callingSignal: FlowGraphSignalConnection): void {
         const delayIndex = getNumericValue(this.delayIndex.getValue(context));
-        if (delayIndex <= 0 || isNaN(delayIndex) || !isFinite(delayIndex)) {
+        if (delayIndex < 0 || isNaN(delayIndex) || !isFinite(delayIndex)) {
+            if (this.config?.ignoreInvalidDelay) {
+                this.out._activateSignal(context);
+                return;
+            }
             return this._reportError(context, "Invalid delay index");
         }
         const timers = context._getGlobalContextVariable("pendingDelays", [] as AdvancedTimer[]);
         const timer = timers[delayIndex];
         if (timer) {
             timer.dispose();
-            // not removing it from the array. Disposing it will clear all of its resources
+            delete timers[delayIndex];
+            context._setGlobalContextVariable("pendingDelays", timers);
         }
+        // The delay is cancelled, so drop it from the active set used by handle validity checks.
+        MarkDelayInactive(context, delayIndex);
         // activate the out output flow
         this.out._activateSignal(context);
     }

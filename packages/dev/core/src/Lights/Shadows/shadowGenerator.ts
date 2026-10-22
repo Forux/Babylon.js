@@ -1,9 +1,9 @@
 import { type SmartArray } from "../../Misc/smartArray";
 import { type Nullable } from "../../types";
 import { type Scene } from "../../scene";
-import { Matrix, Vector3, Vector2, TmpVectors } from "../../Maths/math.vector";
-import { Color4 } from "../../Maths/math.color";
-import { VertexBuffer } from "../../Buffers/buffer";
+import { Matrix, Vector3, Vector2, TmpVectors } from "../../Maths/math.vector.pure";
+import { Color4 } from "../../Maths/math.color.pure";
+import { VertexBuffer } from "../../Buffers/buffer.pure";
 import { type SubMesh } from "../../Meshes/subMesh";
 import { type AbstractMesh } from "../../Meshes/abstractMesh";
 import { type Mesh } from "../../Meshes/mesh";
@@ -12,11 +12,11 @@ import { type IShadowLight } from "../../Lights/shadowLight";
 import { Light } from "../../Lights/light";
 import { type MaterialDefines } from "../../Materials/materialDefines";
 import { type Effect, type IEffectCreationOptions } from "../../Materials/effect";
-import { Texture } from "../../Materials/Textures/texture";
-import { RenderTargetTexture } from "../../Materials/Textures/renderTargetTexture";
+import { Texture } from "../../Materials/Textures/texture.pure";
+import { RegisterRenderTargetTexture, RenderTargetTexture } from "../../Materials/Textures/renderTargetTexture.pure";
 
-import { PostProcess } from "../../PostProcesses/postProcess";
-import { BlurPostProcess } from "../../PostProcesses/blurPostProcess";
+import { PostProcess } from "../../PostProcesses/postProcess.pure";
+import { BlurPostProcess } from "../../PostProcesses/blurPostProcess.pure";
 import { Constants } from "../../Engines/constants";
 import { Observable } from "../../Misc/observable";
 import { _WarnImport } from "../../Misc/devTools";
@@ -1003,6 +1003,12 @@ export class ShadowGenerator implements IShadowGenerator {
 
         RegisterShadowGeneratorSceneComponent(ShadowGenerator);
         ShadowGenerator._SceneComponentInitialization(this._scene);
+
+        // PCF and PCSS filtering bind a comparison sampler through Effect.setDepthStencilTexture,
+        // which is only installed by the render target texture registration. This module imports
+        // renderTargetTexture.pure (side-effect free), so pull the registration in here to guarantee
+        // the sampler is available (otherwise WebGPU bind-group assembly fails for filtered shadows).
+        RegisterRenderTargetTexture();
 
         // Texture type fallback from float to int if not supported.
         const caps = this._scene.getEngine().getCaps();
@@ -2205,8 +2211,8 @@ export class ShadowGenerator implements IShadowGenerator {
         serializationObject.filteringQuality = this.filteringQuality;
         serializationObject.useExponentialShadowMap = this.useExponentialShadowMap;
         serializationObject.useBlurExponentialShadowMap = this.useBlurExponentialShadowMap;
-        serializationObject.useCloseExponentialShadowMap = this.useBlurExponentialShadowMap;
-        serializationObject.useBlurCloseExponentialShadowMap = this.useBlurExponentialShadowMap;
+        serializationObject.useCloseExponentialShadowMap = this.useCloseExponentialShadowMap;
+        serializationObject.useBlurCloseExponentialShadowMap = this.useBlurCloseExponentialShadowMap;
         serializationObject.usePoissonSampling = this.usePoissonSampling;
         serializationObject.depthScale = this.depthScale;
         serializationObject.blurBoxOffset = this.blurBoxOffset;

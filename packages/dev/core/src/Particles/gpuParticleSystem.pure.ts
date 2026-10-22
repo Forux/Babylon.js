@@ -3,7 +3,7 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import { type Immutable, type Nullable, type float, type DataArray } from "../types";
 import { type Color3Gradient, type IValueGradient, type FactorGradient, ColorGradient, GradientHelper } from "../Misc/gradients";
-import { Observable } from "../Misc/observable.pure";
+import { Observable, type Observer } from "../Misc/observable.pure";
 import { Vector3, Matrix, TmpVectors } from "../Maths/math.vector.pure";
 import { Color4, TmpColors } from "../Maths/math.color.pure";
 import { Lerp } from "../Maths/math.scalar.functions";
@@ -16,7 +16,7 @@ import { Attractor } from "./attractor";
 import { Logger } from "../Misc/logger";
 import { BoxParticleEmitter } from "../Particles/EmitterTypes/boxParticleEmitter";
 import { type IDisposable, Scene } from "../scene.pure";
-import { type Effect } from "../Materials/effect.pure";
+import { type Effect, type IEffectCreationOptions } from "../Materials/effect.pure";
 import { ImageProcessingConfiguration } from "../Materials/imageProcessingConfiguration.pure";
 import { RawTexture } from "../Materials/Textures/rawTexture";
 import { Constants } from "../Engines/constants";
@@ -27,6 +27,7 @@ import { CustomParticleEmitter } from "./EmitterTypes/customParticleEmitter";
 import { AbstractEngine } from "../Engines/abstractEngine.pure";
 import { type DataBuffer } from "../Buffers/dataBuffer";
 import { DrawWrapper } from "../Materials/drawWrapper";
+import { ShaderLanguage } from "../Materials/shaderLanguage";
 import { type UniformBufferEffectCommonAccessor } from "../Materials/uniformBufferEffectCommonAccessor";
 import { type IGPUParticleSystemPlatform } from "./IGPUParticleSystemPlatform";
 import { GetClass } from "../Misc/typeStore";
@@ -39,6 +40,7 @@ import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { BindFogParameters, BindLogDepth } from "../Materials/materialHelper.functions";
 import { MeshParticleEmitter } from "./EmitterTypes/meshParticleEmitter";
 import { type Texture } from "core/Materials/Textures/texture.pure";
+import { MaterialHelperGeometryRendering } from "../Materials/materialHelper.geometryrendering";
 
 /**
  * This represents a GPU particle system in Babylon
@@ -58,7 +60,6 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
     private _writePointer = 0;
     private _emitIndex = 0;
     private _emitCount = 0;
-    private _emitRateControl: boolean;
     private _updateBuffer: UniformBufferEffectCommonAccessor;
 
     private _buffer0: Buffer;
@@ -94,8 +95,10 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
 
     private _randomTextureSize: number;
     private _actualFrame = 0;
-    private _drawWrappers: { [blendMode: number]: DrawWrapper };
+    private _drawWrappers: DrawWrapper[][]; // first index is render pass id, second index is blend mode
+    private _renderPassObserver: Nullable<Observer<number>> = null;
     private _customWrappers: { [blendMode: number]: Nullable<DrawWrapper> };
+    private _renderShadersLoaded = false;
 
     private readonly _rawTextureWidth = 256;
 
@@ -171,16 +174,16 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
     }
 
     /**
-     * Gets whether emit rate control is enabled.
+     * Gets or sets whether emit rate control is enabled.
      * When true, the GPU particle system limits the number of active particles
      * to approximately emitRate * maxLifeTime (matching CPU particle behavior)
      * and uses a circular buffer to recycle particle slots.
      * When false (default), all dead particles are recycled immediately,
      * which is the legacy GPU particle behavior.
+     * Changing the value takes effect on the next frame (the update and render effects are rebuilt
+     * automatically when their shader defines change; buffer allocation does not depend on it).
      */
-    public get emitRateControl(): boolean {
-        return this._emitRateControl;
-    }
+    public emitRateControl = false;
 
     /**
      * Forces the particle to write their depth information to the depth buffer. This can help preventing other draw calls
@@ -229,6 +232,9 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * Limited by the fixed-size uniform arrays in the update shaders.
      */
     public readonly maxAttractors: number;
+
+    /** Precomputed per-slot uniform names, avoiding per-attractor string concatenation every frame. */
+    private readonly _attractorUniformNames: string[] = [];
 
     /**
      * Add an attractor to the particle system. Attractors are used to change the direction of the particles in the system.
@@ -533,14 +539,22 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         const colorGradient = new ColorGradient(gradient, color1, color2);
         this._colorGradients.push(colorGradient);
 
-        this._refreshColorGradient(true);
-
-        this._releaseBuffers();
+        if (!this._refreshColorGradient(true)) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
 
-    private _refreshColorGradient(reorder = false) {
+    /**
+     * Resyncs the color gradient state after a change.
+     * @param reorder true to re-sort the gradient list by position
+     * @returns true when the existing lookup texture was re-baked in place (value-only change — nothing to
+     * release, the live particle pool survives), false when the change is structural (family emptied, color2 row
+     * layout flipped, or no texture yet) and the caller must release the buffers; in that case the outdated
+     * texture is disposed for lazy recreation.
+     */
+    private _refreshColorGradient(reorder = false): boolean {
         if (this._colorGradients) {
             if (reorder) {
                 this._colorGradients.sort((a, b) => {
@@ -565,6 +579,13 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
                 }
             }
 
+            // When the texture layout is unchanged, re-bake the existing texture's pixels in place: identity is
+            // preserved, so retained bindings (e.g. the WebGPU update compute shader's) stay valid and no buffer
+            // release is needed.
+            if (this._rebakeColorGradientTexture()) {
+                return true;
+            }
+
             if (this._colorGradientsTexture) {
                 this._colorGradientsTexture.dispose();
                 (<any>this._colorGradientsTexture) = null;
@@ -572,18 +593,80 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         } else {
             this._hasColorGradientColor2 = false;
         }
+
+        return false;
     }
 
-    /** Force the system to rebuild all gradients that need to be resync */
+    /**
+     * Force the system to rebuild all gradients that need to be resync.
+     *
+     * This is the live-edit entry point both Inspectors call from their gradient onChange handlers, so a
+     * value-only edit must preserve the running simulation: every family whose lookup texture can be re-baked
+     * in place is updated without touching the particle buffers. Only a STRUCTURAL change — a family that has
+     * no texture to re-bake yet, one that was emptied, or a color2 row-layout flip — rebuilds the pool.
+     *
+     * An ABSENT family is not a structural change: it has nothing to resync, and counting it as one would
+     * reset the pool on every call (the destruction this method exists to avoid). Absence has two spellings —
+     * see _gradientFamilyNeedsResync.
+     */
     public forceRefreshGradients() {
-        this._refreshColorGradient();
-        this._refreshFactorGradient(this._sizeGradients, "_sizeGradientsTexture");
-        this._refreshFactorGradient(this._angularSpeedGradients, "_angularSpeedGradientsTexture");
-        this._refreshFactorGradient(this._velocityGradients, "_velocityGradientsTexture");
-        this._refreshFactorGradient(this._limitVelocityGradients, "_limitVelocityGradientsTexture");
-        this._refreshFactorGradient(this._dragGradients, "_dragGradientsTexture");
+        let structural = false;
 
-        this.reset();
+        if (this._gradientFamilyNeedsResync(this._colorGradients, "_colorGradientsTexture") && !this._refreshColorGradient()) {
+            structural = true;
+        }
+        if (this._gradientFamilyNeedsResync(this._sizeGradients, "_sizeGradientsTexture") && !this._refreshFactorGradient(this._sizeGradients, "_sizeGradientsTexture")) {
+            structural = true;
+        }
+        if (
+            this._gradientFamilyNeedsResync(this._angularSpeedGradients, "_angularSpeedGradientsTexture") &&
+            !this._refreshFactorGradient(this._angularSpeedGradients, "_angularSpeedGradientsTexture")
+        ) {
+            structural = true;
+        }
+        if (
+            this._gradientFamilyNeedsResync(this._velocityGradients, "_velocityGradientsTexture") &&
+            !this._refreshFactorGradient(this._velocityGradients, "_velocityGradientsTexture")
+        ) {
+            structural = true;
+        }
+        if (
+            this._gradientFamilyNeedsResync(this._limitVelocityGradients, "_limitVelocityGradientsTexture") &&
+            !this._refreshFactorGradient(this._limitVelocityGradients, "_limitVelocityGradientsTexture")
+        ) {
+            structural = true;
+        }
+        if (this._gradientFamilyNeedsResync(this._dragGradients, "_dragGradientsTexture") && !this._refreshFactorGradient(this._dragGradients, "_dragGradientsTexture")) {
+            structural = true;
+        }
+
+        if (structural) {
+            this.reset();
+        }
+    }
+
+    /**
+     * Whether a gradient family still has anything for a resync pass to do.
+     *
+     * Absence has TWO spellings: a family that was never initialized is `null`, but one that has been emptied
+     * stays `[]`. Only the first is falsy, so a bare truthiness test reads an emptied family as unfinished
+     * business on every later call — its refresh finds nothing to re-bake, reports "structural", and
+     * forceRefreshGradients resets the live pool forever after, which is precisely the destruction it exists
+     * to prevent.
+     *
+     * Entries always mean work (re-bake in place, or build when there is no texture yet). An EMPTY family is
+     * work only while it still owns a texture: that is the just-emptied transition, whose stale texture must
+     * be disposed. `[]` with no texture is settled absence — nothing left to resync.
+     * @param gradients the gradient family to test, or null when it was never initialized
+     * @param textureName the name of the lookup texture property backing that family
+     * @returns true when the family still has work for a resync pass, false when its absence is settled
+     */
+    private _gradientFamilyNeedsResync(gradients: Nullable<IValueGradient[]>, textureName: string): boolean {
+        if (!gradients) {
+            return false;
+        }
+
+        return gradients.length > 0 || !!(<any>this)[textureName];
     }
 
     /**
@@ -592,11 +675,13 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @returns the current particle system
      */
     public removeColorGradient(gradient: number): GPUParticleSystem {
-        this._removeGradientAndTexture(gradient, this._colorGradients, this._colorGradientsTexture);
-        (<any>this._colorGradientsTexture) = null;
+        super._removeGradientAndTexture(gradient, this._colorGradients, null);
 
-        // The set of remaining gradients may no longer contain a color2; recompute the flag.
-        this._refreshColorGradient();
+        // The set of remaining gradients may no longer contain a color2; _refreshColorGradient recomputes the flag
+        // and either re-bakes the texture in place (value-only change) or signals a structural change.
+        if (!this._refreshColorGradient()) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
@@ -605,9 +690,13 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * Resets the draw wrappers cache
      */
     public resetDrawCache(): void {
-        for (const blendMode in this._drawWrappers) {
-            const drawWrapper = this._drawWrappers[blendMode];
-            drawWrapper.drawContext?.reset();
+        for (const drawWrappers of this._drawWrappers) {
+            if (!drawWrappers) {
+                continue;
+            }
+            for (const drawWrapper of drawWrappers) {
+                drawWrapper?.drawContext?.reset();
+            }
         }
     }
 
@@ -636,9 +725,9 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
 
         this._addFactorGradient(this._sizeGradients, gradient, factor, factor2);
 
-        this._refreshFactorGradient(this._sizeGradients, "_sizeGradientsTexture");
-
-        this._releaseBuffers();
+        if (!this._refreshFactorGradient(this._sizeGradients, "_sizeGradientsTexture")) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
@@ -649,15 +738,30 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @returns the current particle system
      */
     public removeSizeGradient(gradient: number): GPUParticleSystem {
-        this._removeGradientAndTexture(gradient, this._sizeGradients, this._sizeGradientsTexture);
-        (<any>this._sizeGradientsTexture) = null;
+        this._removeFactorGradient(this._sizeGradients, gradient);
+
+        if (!this._refreshFactorGradient(this._sizeGradients, "_sizeGradientsTexture")) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
 
-    private _refreshFactorGradient(factorGradients: Nullable<FactorGradient[]>, textureName: string) {
+    /**
+     * Resyncs a factor gradient family's lookup texture after a change.
+     * @param factorGradients defines the gradient family that changed
+     * @param textureName defines the name of the property holding the family's lookup texture
+     * @returns true when the existing texture was re-baked in place (value-only change — nothing to release, the
+     * live particle pool survives), false when the caller must release the buffers (no texture to re-bake, or the
+     * family was emptied); in that case the outdated texture is disposed for lazy recreation.
+     */
+    private _refreshFactorGradient(factorGradients: Nullable<FactorGradient[]>, textureName: string): boolean {
         if (!factorGradients) {
-            return;
+            return false;
+        }
+
+        if (this._rebakeFactorGradientTexture(factorGradients, textureName)) {
+            return true;
         }
 
         const that = this as any;
@@ -665,6 +769,8 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             that[textureName].dispose();
             that[textureName] = null;
         }
+
+        return false;
     }
 
     /**
@@ -680,9 +786,10 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         }
 
         this._addFactorGradient(this._angularSpeedGradients, gradient, factor, factor2);
-        this._refreshFactorGradient(this._angularSpeedGradients, "_angularSpeedGradientsTexture");
 
-        this._releaseBuffers();
+        if (!this._refreshFactorGradient(this._angularSpeedGradients, "_angularSpeedGradientsTexture")) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
@@ -693,8 +800,11 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @returns the current particle system
      */
     public removeAngularSpeedGradient(gradient: number): GPUParticleSystem {
-        this._removeGradientAndTexture(gradient, this._angularSpeedGradients, this._angularSpeedGradientsTexture);
-        (<any>this._angularSpeedGradientsTexture) = null;
+        this._removeFactorGradient(this._angularSpeedGradients, gradient);
+
+        if (!this._refreshFactorGradient(this._angularSpeedGradients, "_angularSpeedGradientsTexture")) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
@@ -712,9 +822,10 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         }
 
         this._addFactorGradient(this._velocityGradients, gradient, factor, factor2);
-        this._refreshFactorGradient(this._velocityGradients, "_velocityGradientsTexture");
 
-        this._releaseBuffers();
+        if (!this._refreshFactorGradient(this._velocityGradients, "_velocityGradientsTexture")) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
@@ -725,8 +836,11 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @returns the current particle system
      */
     public removeVelocityGradient(gradient: number): GPUParticleSystem {
-        this._removeGradientAndTexture(gradient, this._velocityGradients, this._velocityGradientsTexture);
-        (<any>this._velocityGradientsTexture) = null;
+        this._removeFactorGradient(this._velocityGradients, gradient);
+
+        if (!this._refreshFactorGradient(this._velocityGradients, "_velocityGradientsTexture")) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
@@ -744,9 +858,10 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         }
 
         this._addFactorGradient(this._limitVelocityGradients, gradient, factor, factor2);
-        this._refreshFactorGradient(this._limitVelocityGradients, "_limitVelocityGradientsTexture");
 
-        this._releaseBuffers();
+        if (!this._refreshFactorGradient(this._limitVelocityGradients, "_limitVelocityGradientsTexture")) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
@@ -757,8 +872,11 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @returns the current particle system
      */
     public removeLimitVelocityGradient(gradient: number): GPUParticleSystem {
-        this._removeGradientAndTexture(gradient, this._limitVelocityGradients, this._limitVelocityGradientsTexture);
-        (<any>this._limitVelocityGradientsTexture) = null;
+        this._removeFactorGradient(this._limitVelocityGradients, gradient);
+
+        if (!this._refreshFactorGradient(this._limitVelocityGradients, "_limitVelocityGradientsTexture")) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
@@ -776,9 +894,10 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         }
 
         this._addFactorGradient(this._dragGradients, gradient, factor, factor2);
-        this._refreshFactorGradient(this._dragGradients, "_dragGradientsTexture");
 
-        this._releaseBuffers();
+        if (!this._refreshFactorGradient(this._dragGradients, "_dragGradientsTexture")) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
@@ -789,8 +908,11 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @returns the current particle system
      */
     public removeDragGradient(gradient: number): GPUParticleSystem {
-        this._removeGradientAndTexture(gradient, this._dragGradients, this._dragGradientsTexture);
-        (<any>this._dragGradientsTexture) = null;
+        this._removeFactorGradient(this._dragGradients, gradient);
+
+        if (!this._refreshFactorGradient(this._dragGradients, "_dragGradientsTexture")) {
+            this._releaseBuffers();
+        }
 
         return this;
     }
@@ -995,10 +1117,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         this._customWrappers = { 0: new DrawWrapper(this._engine) };
         this._customWrappers[0]!.effect = customEffect;
 
-        this._drawWrappers = { 0: new DrawWrapper(this._engine) };
-        if (this._drawWrappers[0].drawContext) {
-            this._drawWrappers[0].drawContext.useInstancing = true;
-        }
+        this._drawWrappers = [];
 
         this._createIndexBuffer();
 
@@ -1026,8 +1145,11 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         this._maxActiveParticleCount = fullOptions.capacity;
         this._currentActiveCount = 0;
         this._isAnimationSheetEnabled = isAnimationSheetEnabled;
-        this._emitRateControl = !!options.emitRateControl;
+        this.emitRateControl = !!options.emitRateControl;
         this.maxAttractors = options.maxAttractors ?? 8;
+        for (let attractorIndex = 0; attractorIndex < this.maxAttractors; attractorIndex++) {
+            this._attractorUniformNames.push("attractorPositionAndStrength[" + attractorIndex + "]");
+        }
 
         this.particleEmitterType = new BoxParticleEmitter();
 
@@ -1437,7 +1559,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             defines += "\n#define MAX_ATTRACTORS " + this.maxAttractors;
         }
 
-        if (this._emitRateControl) {
+        if (this.emitRateControl) {
             defines += "\n#define EMITRATECTRL";
         }
 
@@ -1481,13 +1603,32 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         this.fillDefines(defines, blendMode);
 
         // Effect
-        let drawWrapper = this._drawWrappers[blendMode];
+        const currentRenderPassId = this._engine._features.supportRenderPasses ? this._engine.currentRenderPassId : Constants.RENDERPASS_MAIN;
+        const geometryRendering = MaterialHelperGeometryRendering._PrepareStringDefines(currentRenderPassId, defines);
+        const geometryRenderingConfiguration = geometryRendering ? MaterialHelperGeometryRendering.GetConfiguration(currentRenderPassId) : undefined;
+
+        let drawWrappers = this._drawWrappers[currentRenderPassId];
+        if (!drawWrappers) {
+            drawWrappers = this._drawWrappers[currentRenderPassId] = [];
+            if (currentRenderPassId !== Constants.RENDERPASS_MAIN && !this._renderPassObserver) {
+                this._renderPassObserver = (this._engine._onReleaseRenderPassObservable ??= new Observable<number>()).add((id) => {
+                    const releasedWrappers = this._drawWrappers[id];
+                    if (releasedWrappers) {
+                        for (const wrapper of releasedWrappers) {
+                            wrapper?.dispose();
+                        }
+                        delete this._drawWrappers[id];
+                    }
+                });
+            }
+        }
+        let drawWrapper = drawWrappers[blendMode];
         if (!drawWrapper) {
             drawWrapper = new DrawWrapper(this._engine);
             if (drawWrapper.drawContext) {
                 drawWrapper.drawContext.useInstancing = true;
             }
-            this._drawWrappers[blendMode] = drawWrapper;
+            drawWrappers[blendMode] = drawWrapper;
         }
 
         const join = defines.join("\n");
@@ -1497,11 +1638,57 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             const samplers: Array<string> = [];
 
             this.fillUniformsAttributesAndSamplerNames(uniforms, attributes, samplers);
+            if (geometryRendering) {
+                uniforms.push("cameraInfo", "inverseEmitterWM", "objectId", "meshBlendTag", "geometryZeroAlphaDiscard");
+            }
 
-            drawWrapper.setEffect(this._engine.createEffect("gpuRenderParticles", attributes, uniforms, samplers, join), join);
+            const shaderLanguage = this._engine.isWebGPU ? ShaderLanguage.WGSL : ShaderLanguage.GLSL;
+            drawWrapper.setEffect(
+                this._engine.createEffect(
+                    "gpuRenderParticles",
+                    <IEffectCreationOptions>{
+                        attributes,
+                        uniformsNames: uniforms,
+                        samplers,
+                        defines: join,
+                        shaderLanguage,
+                        multiTarget: geometryRendering,
+                        indexParameters: geometryRendering ? { buffersCount: geometryRenderingConfiguration?._mrtCount ?? 0 } : undefined,
+                        extraInitializationsAsync: this._renderShadersLoaded
+                            ? undefined
+                            : async () => {
+                                  if (shaderLanguage === ShaderLanguage.WGSL) {
+                                      await Promise.all([import("../ShadersWGSL/gpuRenderParticles.vertex"), import("../ShadersWGSL/gpuRenderParticles.fragment")]);
+                                  }
+
+                                  this._renderShadersLoaded = true;
+                              },
+                    },
+                    this._engine
+                ),
+                join
+            );
         }
 
         return drawWrapper;
+    }
+
+    private _bindGeometryRendering(effect: Effect, emitterWM: Matrix): void {
+        const renderPassId = this._engine._features.supportRenderPasses ? this._engine.currentRenderPassId : Constants.RENDERPASS_MAIN;
+        const configuration = MaterialHelperGeometryRendering.GetConfiguration(renderPassId);
+        if (!configuration?._defines) {
+            return;
+        }
+
+        effect.setFloat("objectId", 0);
+        effect.setInt("meshBlendTag", 0);
+
+        const camera = this._scene?.activeCamera;
+        effect.setFloat2("cameraInfo", camera?.minZ ?? 0, camera?.maxZ ?? 1);
+        if (this.isLocal) {
+            emitterWM.invertToRef(TmpVectors.Matrix[2]);
+            effect.setMatrix("inverseEmitterWM", TmpVectors.Matrix[2]);
+        }
     }
 
     /**
@@ -1623,7 +1810,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             defines.push("#define ANIMATESHEET");
         }
 
-        if (this._emitRateControl) {
+        if (this.emitRateControl) {
             defines.push("#define EMITRATECTRL");
         }
 
@@ -1680,13 +1867,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         }
     }
 
-    private _createFactorGradientTexture(factorGradients: Nullable<IValueGradient[]>, textureName: string) {
-        const texture: RawTexture = (<any>this)[textureName];
-
-        if (!factorGradients || !factorGradients.length || texture) {
-            return;
-        }
-
+    private _bakeFactorGradientData(factorGradients: IValueGradient[]): Float32Array {
         const data = new Float32Array(this._rawTextureWidth * 2);
 
         for (let x = 0; x < this._rawTextureWidth; x++) {
@@ -1699,6 +1880,40 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
                 data[x * 2 + 1] = Lerp(cg.factor2 ?? cg.factor1, ng.factor2 ?? ng.factor1, scale);
             });
         }
+
+        return data;
+    }
+
+    /**
+     * Re-bakes an active factor gradient family's lookup texture pixels in place. The texture identity is
+     * preserved, so retained bindings (e.g. the WebGPU update compute shader's) stay valid and no buffer
+     * release is needed — the live particle pool survives the edit. The texture layout is independent of the
+     * number of stops (fixed _rawTextureWidth x 1), so any change within an active family can be re-baked.
+     * @param factorGradients defines the gradient family to bake
+     * @param textureName defines the name of the property holding the family's lookup texture
+     * @returns false when there is nothing to re-bake (no texture yet, or the family was emptied) — callers
+     * fall back to the dispose + release path.
+     */
+    private _rebakeFactorGradientTexture(factorGradients: Nullable<FactorGradient[]>, textureName: string): boolean {
+        const texture: Nullable<RawTexture> = (<any>this)[textureName];
+
+        if (!texture || !factorGradients || !factorGradients.length) {
+            return false;
+        }
+
+        texture.update(this._bakeFactorGradientData(factorGradients));
+
+        return true;
+    }
+
+    private _createFactorGradientTexture(factorGradients: Nullable<IValueGradient[]>, textureName: string) {
+        const texture: RawTexture = (<any>this)[textureName];
+
+        if (!factorGradients || !factorGradients.length || texture) {
+            return;
+        }
+
+        const data = this._bakeFactorGradientData(factorGradients);
 
         (<any>this)[textureName] = new RawTexture(
             data,
@@ -1872,22 +2087,14 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         this._meshEmitterUsedNormals = useNormals;
     }
 
-    private _createColorGradientTexture() {
-        if (!this._colorGradients || !this._colorGradients.length || this._colorGradientsTexture) {
-            return;
-        }
-
-        // When any stop has a color2, pack color1 into row 0 and color2 into row 1. The render shader
-        // samples both rows and lerps using the particle's persistent seed.x for per-particle randomness.
-        const hasColor2 = this._hasColorGradientColor2;
-        const height = hasColor2 ? 2 : 1;
+    private _bakeColorGradientData(height: number): Uint8Array {
         const data = new Uint8Array(this._rawTextureWidth * 4 * height);
         const tmpColor = TmpColors.Color4[0];
 
         for (let x = 0; x < this._rawTextureWidth; x++) {
             const ratio = x / this._rawTextureWidth;
 
-            GradientHelper.GetCurrentGradient(ratio, this._colorGradients, (currentGradient, nextGradient, scale) => {
+            GradientHelper.GetCurrentGradient(ratio, this._colorGradients!, (currentGradient, nextGradient, scale) => {
                 Color4.LerpToRef((<ColorGradient>currentGradient).color1, (<ColorGradient>nextGradient).color1, scale, tmpColor);
                 data[x * 4] = tmpColor.r * 255;
                 data[x * 4 + 1] = tmpColor.g * 255;
@@ -1896,12 +2103,12 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             });
         }
 
-        if (hasColor2) {
+        if (height === 2) {
             const rowOffset = this._rawTextureWidth * 4;
             for (let x = 0; x < this._rawTextureWidth; x++) {
                 const ratio = x / this._rawTextureWidth;
 
-                GradientHelper.GetCurrentGradient(ratio, this._colorGradients, (currentGradient, nextGradient, scale) => {
+                GradientHelper.GetCurrentGradient(ratio, this._colorGradients!, (currentGradient, nextGradient, scale) => {
                     const cg = currentGradient as ColorGradient;
                     const ng = nextGradient as ColorGradient;
                     // Fall back to color1 for stops without a color2 so the row stays continuous.
@@ -1913,6 +2120,43 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
                 });
             }
         }
+
+        return data;
+    }
+
+    /**
+     * Re-bakes the color gradient lookup texture pixels in place (same texture identity, so retained bindings —
+     * e.g. the WebGPU update compute shader's — stay valid and the live particle pool survives the edit). Only
+     * valid while the row layout is unchanged: a color2 range appearing or disappearing changes the texture
+     * height and the render vertex buffer layout, which must go through the structural dispose + release path.
+     * @returns false when the re-bake cannot handle the change (no texture yet, family emptied, or row layout flip)
+     */
+    private _rebakeColorGradientTexture(): boolean {
+        const texture = this._colorGradientsTexture;
+
+        if (!texture || !this._colorGradients || !this._colorGradients.length) {
+            return false;
+        }
+
+        const height = this._hasColorGradientColor2 ? 2 : 1;
+        if (texture.getSize().height !== height) {
+            return false;
+        }
+
+        texture.update(this._bakeColorGradientData(height));
+
+        return true;
+    }
+
+    private _createColorGradientTexture() {
+        if (!this._colorGradients || !this._colorGradients.length || this._colorGradientsTexture) {
+            return;
+        }
+
+        // When any stop has a color2, pack color1 into row 0 and color2 into row 1. The render shader
+        // samples both rows and lerps using the particle's persistent seed.x for per-particle randomness.
+        const height = this._hasColorGradientColor2 ? 2 : 1;
+        const data = this._bakeColorGradientData(height);
 
         this._colorGradientsTexture = RawTexture.CreateRGBATexture(data, this._rawTextureWidth, height, this._scene, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
         this._colorGradientsTexture.name = "colorGradients";
@@ -1926,7 +2170,8 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         this._engine.enableEffect(drawWrapper);
         const viewMatrix = this._scene?.getViewMatrix() || Matrix.IdentityReadOnly;
         effect.setMatrix("view", viewMatrix);
-        effect.setMatrix("projection", this.defaultProjectionMatrix ?? this._scene!.getProjectionMatrix());
+        const projectionMatrix = this.defaultProjectionMatrix ?? this._scene!.getProjectionMatrix();
+        effect.setMatrix("projection", projectionMatrix);
         effect.setTexture("diffuseSampler", this.particleTexture);
         effect.setVector2("translationPivot", this.translationPivot);
         const worldOffset = this.worldOffset.subtractToRef(this._scene?.floatingOriginOffset || Vector3.ZeroReadOnly, TmpVectors.Vector3[0]);
@@ -1961,9 +2206,12 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         }
 
         if (defines.indexOf("#define BILLBOARDMODE_ALL") >= 0) {
-            const invView = viewMatrix.clone();
-            invView.invert();
-            effect.setMatrix("invView", invView);
+            viewMatrix.invertToRef(TmpVectors.Matrix[1]);
+            effect.setMatrix("invView", TmpVectors.Matrix[1]);
+        }
+
+        if (effect._multiTarget) {
+            this._bindGeometryRendering(effect, emitterWM);
         }
 
         // Log. depth
@@ -1979,26 +2227,31 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         // Draw order
         this._setEngineBasedOnBlendMode(blendMode);
 
-        // Bind source VAO
-        this._platform.bindDrawBuffers(this._targetIndex, effect, this._scene?.forceWireframe ? this._linesIndexBufferUseInstancing : null);
-
-        if (this._onBeforeDrawParticlesObservable) {
-            this._onBeforeDrawParticlesObservable.notifyObservers(effect);
+        if (effect._multiTarget) {
+            MaterialHelperGeometryRendering._BindZeroAlphaDiscard(this._engine, effect);
         }
+        let rendered = false;
+        try {
+            if (MaterialHelperGeometryRendering._BindAttachmentsForEffect(this._engine, effect)) {
+                this._platform.bindDrawBuffers(this._targetIndex, effect, this._scene?.forceWireframe ? this._linesIndexBufferUseInstancing : null);
 
-        // Render
-        if (this._scene?.forceWireframe) {
-            this._engine.drawElementsType(Constants.MATERIAL_LineStripDrawMode, 0, 10, this._currentActiveCount);
-        } else {
-            this._engine.drawArraysType(Constants.MATERIAL_TriangleStripDrawMode, 0, 4, this._currentActiveCount);
+                if (this._onBeforeDrawParticlesObservable) {
+                    this._onBeforeDrawParticlesObservable.notifyObservers(effect);
+                }
+
+                if (this._scene?.forceWireframe) {
+                    this._engine.drawElementsType(Constants.MATERIAL_LineStripDrawMode, 0, 10, this._currentActiveCount);
+                } else {
+                    this._engine.drawArraysType(Constants.MATERIAL_TriangleStripDrawMode, 0, 4, this._currentActiveCount);
+                }
+                rendered = true;
+            }
+        } finally {
+            MaterialHelperGeometryRendering._RestoreAttachments(this._engine);
         }
         this._engine.setAlphaMode(Constants.ALPHA_DISABLE);
 
-        if (this._scene?.forceWireframe) {
-            this._engine.unbindInstanceAttributes();
-        }
-
-        return this._currentActiveCount;
+        return rendered ? this._currentActiveCount : 0;
     }
 
     /** @internal */
@@ -2078,7 +2331,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
 
             for (let i = 0; i < this._attractors.length; i++) {
                 const attractor = this._attractors[i];
-                const name = "attractorPositionAndStrength[" + i + "]";
+                const name = this._attractorUniformNames[i];
                 if (invWorld) {
                     const localPos = TmpVectors.Vector3[0];
                     Vector3.TransformCoordinatesToRef(attractor.position, invWorld, localPos);
@@ -2203,7 +2456,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             }
         }
 
-        if (this._emitRateControl) {
+        if (this.emitRateControl) {
             // Emit-rate-controlled mode: limits active particles to ~emitRate * maxLifeTime,
             // matching CPU particle behavior with circular buffer recycling.
 
@@ -2305,6 +2558,12 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
                 outparticles = this._render(this.blendMode, emitterWM);
             }
 
+            // bindDrawBuffers() binds onto the default VAO whenever the render effect differs from the one
+            // the render VAO was recorded with. Reset the instance divisors once all passes are drawn, so the
+            // next non-instanced draw (e.g. the post-process quad) does not inherit them. Resetting between
+            // the MULTIPLYADD passes would break the second pass: bindBuffers() skips rebinding when its
+            // buffers and effect are unchanged, so it would draw with divisor 0.
+            this._engine.unbindInstanceAttributes();
             this._engine.setAlphaMode(Constants.ALPHA_DISABLE);
         }
 
@@ -2358,12 +2617,18 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
      * @param disposeTexture defines if the particule texture must be disposed as well (true by default)
      */
     public dispose(disposeTexture = true): void {
-        for (const blendMode in this._drawWrappers) {
-            const drawWrapper = this._drawWrappers[blendMode];
-            drawWrapper.dispose();
+        this._engine._onReleaseRenderPassObservable?.remove(this._renderPassObserver);
+        this._renderPassObserver = null;
+        for (const drawWrappers of this._drawWrappers) {
+            if (!drawWrappers) {
+                continue;
+            }
+            for (const drawWrapper of drawWrappers) {
+                drawWrapper?.dispose();
+            }
         }
 
-        this._drawWrappers = {};
+        this._drawWrappers = [];
 
         if (this._scene) {
             const index = this._scene.particleSystems.indexOf(this);
@@ -2475,10 +2740,22 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
         }
 
         const serialization = this.serialize(cloneTexture);
+        // When the texture is not serialized it is stored by name only, and Parse would reload it from
+        // that name (which can resolve to a different image and reset texture settings like level).
+        // Prefer a faithful copy of the source texture, and only skip the name-based reload when that
+        // copy is available (clone() can legally return null for textures that do not implement it).
+        const clonedTexture = cloneTexture === false && this.particleTexture ? this.particleTexture.clone() : null;
+        if (clonedTexture) {
+            serialization.textureName = undefined;
+        }
         const result = GPUParticleSystem.Parse(serialization, this._scene || this._engine, this._rootUrl);
         result.name = name;
         result.customShader = program;
         result._customWrappers = custom;
+
+        if (clonedTexture) {
+            result.particleTexture = clonedTexture;
+        }
 
         if (newEmitter === undefined) {
             newEmitter = this.emitter;
@@ -2765,7 +3042,7 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
 
         serializationObject.activeParticleCount = this.activeParticleCount;
         serializationObject.randomTextureSize = this._randomTextureSize;
-        serializationObject.emitRateControl = this._emitRateControl;
+        serializationObject.emitRateControl = this.emitRateControl;
         serializationObject.maxAttractors = this.maxAttractors;
         serializationObject.customShader = this.customShader;
 

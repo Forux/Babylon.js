@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-restricted-imports */
 export * from "./baseTexture";
-// eslint-disable-next-line import/export
+
 export * from "./baseTexture.polynomial";
 export * from "./colorGradingTexture";
 export * from "./cubeTexture";
@@ -12,6 +12,7 @@ export * from "./envCubeTexture";
 export * from "./hdrCubeTexture";
 export * from "./exrCubeTexture";
 export * from "./htmlElementTexture";
+export * from "./HTML/index";
 export * from "./internalTexture";
 export * from "./Loaders/index";
 export * from "./mirrorTexture";
@@ -21,6 +22,7 @@ export * from "./Procedurals/index";
 export * from "./rawCubeTexture";
 export * from "./rawTexture";
 export * from "./rawTexture2DArray";
+export * from "./rawTexture2DArray.functions";
 export * from "./rawTexture3D";
 export * from "./refractionTexture";
 export * from "./renderTargetTexture";
@@ -58,6 +60,7 @@ export * from "../../Shaders/ShadersInclude/hdrFilteringFunctions";
 
 // Intersection & LTC helper functions (needed by external packages)
 export * from "../../ShadersWGSL/ShadersInclude/clusteredLightingFunctions";
+export * from "../../ShadersWGSL/ShadersInclude/clusteredLightingCompute";
 export * from "../../ShadersWGSL/ShadersInclude/intersectionFunctions";
 export * from "../../ShadersWGSL/ShadersInclude/ltcHelperFunctions";
 export * from "../../Shaders/ShadersInclude/clusteredLightingFunctions";

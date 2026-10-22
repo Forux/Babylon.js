@@ -5,11 +5,13 @@ import { type FlowGraphContext } from "../../flowGraphContext";
 import { FlowGraphEventBlock } from "../../flowGraphEventBlock";
 import { type Nullable } from "../../../types";
 import { Logger } from "../../../Misc/logger";
-import { type RichType, getRichTypeByFlowGraphType } from "../../flowGraphRichTypes.pure";
+import { type RichType, getRichTypeByFlowGraphType, RichTypeString } from "../../flowGraphRichTypes.pure";
+import { type FlowGraphDataConnection } from "../../flowGraphDataConnection.pure";
 import { type IFlowGraphBlockConfiguration } from "../../flowGraphBlock";
 import { FlowGraphBlockNames } from "../flowGraphBlockNames";
 import { FlowGraphCoordinator } from "core/FlowGraph/flowGraphCoordinator";
 import { RegisterClass } from "../../../Misc/typeStore";
+import { defaultValueSerializationFunction } from "../../serialization";
 /**
  * Parameters used to create a FlowGraphReceiveCustomEventBlock.
  */
@@ -23,7 +25,16 @@ export interface IFlowGraphReceiveCustomEventBlockConfiguration extends IFlowGra
      * The names of the data outputs for that event. Should be in the same order as the event data in
      * SendCustomEvent
      */
-    eventData: { [key: string]: { type: RichType<any> } };
+    eventData: { [key: string]: { type: RichType<any>; value?: any } };
+}
+
+/**
+ * Returns the event-dispatch key for an authored custom event id.
+ * @param eventId authored custom event id
+ * @returns namespaced event key
+ */
+export function GetFlowGraphCustomEventKey(eventId: string): string {
+    return `custom:${encodeURIComponent(eventId)}`;
 }
 
 /**
@@ -34,6 +45,18 @@ export interface IFlowGraphReceiveCustomEventBlockConfiguration extends IFlowGra
 export class FlowGraphReceiveCustomEventBlock extends FlowGraphEventBlock {
     public override initPriority: number = 1;
 
+    /**
+     * Output: the opaque reference identifying the received event source.
+     * Receivers configured with the same event id share the same reference, so comparing their
+     * `event` outputs for equality succeeds. The reference format is owned by the host environment.
+     */
+    public readonly eventRef: FlowGraphDataConnection<string>;
+
+    /** @returns the configured custom event id */
+    public override get eventKey(): string {
+        return GetFlowGraphCustomEventKey(this.config.eventId);
+    }
+
     constructor(
         /**
          * the configuration of the block
@@ -42,15 +65,26 @@ export class FlowGraphReceiveCustomEventBlock extends FlowGraphEventBlock {
     ) {
         super(config);
         // use event data to register data outputs
-        for (const key in this.config.eventData) {
+        for (const key of Object.keys(this.config.eventData ?? {})) {
             const entry = this.config.eventData[key];
             // Handle deserialized config where type may be a string typeName, a plain object
             // with a typeName property (from old JSON serialization), or a proper RichType instance.
             const typeKey = typeof entry.type === "string" ? entry.type : entry.type?.typeName;
             const richType = typeof entry.type?.serialize === "function" ? entry.type : getRichTypeByFlowGraphType(typeKey);
             entry.type = richType;
-            this.registerDataOutput(key, richType);
+            // Pass default value from event data schema so outputs have the correct initial value
+            this.registerDataOutput(key, richType, (entry as any).value);
         }
+        // Reserved `event` output exposing the event reference. Guard against a
+        // (pathological) custom event value socket literally named "event".
+        this.eventRef =
+            this.config.eventData && Object.prototype.hasOwnProperty.call(this.config.eventData, "event")
+                ? this.getDataOutput("event")!
+                : this.registerDataOutput("event", RichTypeString);
+    }
+
+    public override _updateOutputs(context: FlowGraphContext): void {
+        this.eventRef.setValue(context.getEventReference(this.eventKey), context);
     }
 
     public override _preparePendingTasks(context: FlowGraphContext): void {
@@ -61,14 +95,44 @@ export class FlowGraphReceiveCustomEventBlock extends FlowGraphEventBlock {
             return;
         }
 
-        const eventObserver = observable.add((eventData: { [key: string]: any }) => {
-            const keys = Object.keys(eventData);
-            for (const key of keys) {
-                this.getDataOutput(key)?.setValue(eventData[key], context);
+        const eventObserver = observable.add((eventData: { [key: string]: any }, eventState) => {
+            // Make this dispatch's EventState reachable by event/stopPropagation
+            // for the duration of the synchronous receiver flow.
+            context.configuration.coordinator._beginEventDispatch(this.eventKey, eventState);
+            try {
+                // Drive the outputs from the configured payload schema rather than from the incoming
+                // keys, so a key the sender omitted (or sent as undefined) resets to its configured
+                // default instead of retaining the value from a previous dispatch.
+                for (const key of Object.keys(this.config.eventData ?? {})) {
+                    const output = this.getDataOutput(key);
+                    if (!output) {
+                        continue;
+                    }
+                    const incoming = eventData?.[key];
+                    output.setValue(incoming === undefined ? this._getEventDataDefault(key) : incoming, context);
+                }
+                // Expose the event reference before activating downstream flow.
+                this.eventRef.setValue(context.getEventReference(this.eventKey), context);
+                this._execute(context);
+            } finally {
+                context.configuration.coordinator._endEventDispatch();
             }
-            this._execute(context);
         });
         context._setExecutionVariable(this, "_eventObserver", eventObserver);
+    }
+
+    /**
+     * The value an output falls back to when the sender provides no value for it: the default
+     * declared by the payload schema, or the socket type's default when the schema declares none.
+     * @param key the payload key
+     * @returns the default value for that key
+     */
+    private _getEventDataDefault(key: string): any {
+        const entry =
+            this.config.eventData && Object.prototype.hasOwnProperty.call(this.config.eventData, key)
+                ? (this.config.eventData[key] as { type: RichType<any>; value?: any })
+                : undefined;
+        return entry?.value !== undefined ? entry.value : entry?.type?.defaultValue;
     }
     public override _cancelPendingTasks(context: FlowGraphContext): void {
         const observable = context.configuration.coordinator.getCustomEventObservable(this.config.eventId);
@@ -87,9 +151,19 @@ export class FlowGraphReceiveCustomEventBlock extends FlowGraphEventBlock {
     public override serialize(serializationObject: any = {}) {
         super.serialize(serializationObject);
         // Override the eventData in config to store typeName strings instead of RichType instances
-        const serializedEventData: any = {};
-        for (const key in this.config.eventData) {
-            serializedEventData[key] = { type: this.config.eventData[key].type.typeName };
+        const serializedEventData: any = Object.create(null);
+        for (const key of Object.keys(this.config.eventData ?? {})) {
+            const entry = this.config.eventData[key];
+            const serializedEntry: { type: string; value?: unknown } = { type: entry.type.typeName };
+            if (entry.value !== undefined) {
+                defaultValueSerializationFunction("value", entry.value, serializedEntry);
+            }
+            Object.defineProperty(serializedEventData, key, {
+                configurable: true,
+                enumerable: true,
+                value: serializedEntry,
+                writable: true,
+            });
         }
         serializationObject.config.eventData = serializedEventData;
     }

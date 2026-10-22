@@ -5,7 +5,6 @@ import { type PrimitiveProps } from "./primitive";
 import { Input, makeStyles, mergeClasses, tokens, useId, useMergedRefs } from "@fluentui/react-components";
 import { ArrowBidirectionalUpDownFilled } from "@fluentui/react-icons";
 
-import { Clamp } from "core/Maths/math.scalar.functions";
 import { ToolContext } from "../hoc/fluentToolWrapper";
 import { useKeyState } from "../hooks/keyboardHooks";
 import { InfoLabel } from "./infoLabel";
@@ -25,13 +24,27 @@ function CoerceStepValue(step: number, isFineKeyPressed: boolean, isCourseKeyPre
     return step;
 }
 
-// Allow arbitrary expressions, primarily for math operations (e.g. 10*60 for 10 minutes in seconds).
-// Use Function constructor to safely evaluate the expression without allowing access to scope.
-// If the expression is invalid, fallback to NaN which will be caught by validateValue and prevent committing.
+// Parse the raw input into a number, supporting plain numeric values and arbitrary math expressions
+// (e.g. "10*60" for 10 minutes in seconds).
+// First, try Number() so plain numeric input works even under a strict Content-Security-Policy that
+// disallows eval/Function. Only fall back to the Function constructor for non-numeric inputs that may
+// be expressions. Empty/whitespace input returns NaN so validateValue rejects it rather than committing
+// 0 (which is what Number("") would otherwise return).
+// Non-finite results (NaN, +/-Infinity) are rejected from both paths so callers don't have to handle them.
 function EvaluateExpression(rawValue: string): number {
-    const val = rawValue.trim();
+    rawValue = rawValue.trim();
+    if (rawValue.length === 0) {
+        return NaN;
+    }
+
+    const value = Number(rawValue);
+    if (Number.isFinite(value)) {
+        return value;
+    }
+
     try {
-        return Number(Function(`"use strict";return (${val})`)());
+        const result = Number(Function(`"use strict";return (${rawValue})`)());
+        return Number.isFinite(result) ? result : NaN;
     } catch {
         return NaN;
     }
@@ -134,7 +147,7 @@ export const SpinButton = forwardRef<HTMLInputElement, SpinButtonProps>((props, 
     );
 
     // Constrain a value to the valid range by clamping to [min, max].
-    const constrainValue = useCallback((v: number) => Clamp(v, min ?? -Infinity, max ?? Infinity), [min, max]);
+    const constrainValue = useCallback((v: number) => Math.min(max ?? Infinity, Math.max(min ?? -Infinity, v)), [min, max]);
 
     const tryCommitValue = useCallback(
         (currVal: number) => {

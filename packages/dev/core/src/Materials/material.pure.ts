@@ -669,6 +669,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * | 18 | ALPHA_MIN | Defines that alpha blending is COLOR=MIN(SRC, DEST), ALPHA=MIN(SRC_ALPHA, DEST_ALPHA) |
      * | 19 | ALPHA_MAX | Defines that alpha blending is COLOR=MAX(SRC, DEST), ALPHA=MAX(SRC_ALPHA, DEST_ALPHA) |
      * | 20 | ALPHA_DUAL_SRC0_ADD_SRC1xDST | Defines that alpha blending uses dual source blending and is COLOR=SRC + SRC1 * DEST, ALPHA=DST_ALPHA |
+     * | 21 | ALPHA_REPLACE_COLOR | Defines that alpha blending is COLOR=SRC, ALPHA=SRC_ALPHA + (1 - SRC_ALPHA) * DEST_ALPHA |
      *
      */
     public set alphaMode(value: number) {
@@ -1379,14 +1380,16 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                 continue;
             }
             for (const subMesh of mesh.subMeshes) {
-                if (subMesh.getMaterial() !== this) {
-                    continue;
-                }
-
-                for (const drawWrapper of subMesh._drawWrappers) {
+                for (let passId = 0; passId < subMesh._drawWrappers.length; passId++) {
+                    const drawWrapper = subMesh._drawWrappers[passId];
                     if (!drawWrapper) {
                         continue;
                     }
+
+                    if (subMesh.getMaterial(true, passId) !== this) {
+                        continue;
+                    }
+
                     if (this._materialContext === drawWrapper.materialContext) {
                         drawWrapper._wasPreviouslyReady = false;
                         drawWrapper._wasPreviouslyUsingInstances = null;
@@ -1848,11 +1851,17 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                 continue;
             }
             for (const subMesh of mesh.subMeshes) {
-                if (subMesh.getMaterial() !== this) {
-                    continue;
-                }
+                for (let passId = 0; passId < subMesh._drawWrappers.length; passId++) {
+                    const drawWrapper = subMesh._drawWrappers[passId];
+                    if (!drawWrapper) {
+                        continue;
+                    }
 
-                subMesh.resetDrawCache();
+                    if (subMesh.getMaterial(true, passId) !== this) {
+                        continue;
+                    }
+                    subMesh.resetDrawCache(passId);
+                }
             }
         }
     }
@@ -1873,16 +1882,24 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                 continue;
             }
             for (const subMesh of mesh.subMeshes) {
-                // We want to skip the submeshes which are not using this material or which have not yet rendered at least once
-                const material = subMesh.getMaterial() || (scene._hasDefaultMaterial ? scene.defaultMaterial : null);
-                if (material !== this) {
+                const drawWrappers = subMesh._drawWrappers;
+                // Skip the submeshes that have not rendered yet, and those with no render pass that can resolve to this material,
+                // without resolving each pass
+                if (!drawWrappers.length || !subMesh._mayRenderWithMaterial(this)) {
                     continue;
                 }
 
-                for (const drawWrapper of subMesh._drawWrappers) {
-                    if (!drawWrapper || !drawWrapper.defines || !(drawWrapper.defines as MaterialDefines).markAllAsDirty) {
+                // We want to skip the submeshes which are not using this material or which have not yet rendered at least once
+                for (let passId = 0; passId < drawWrappers.length; passId++) {
+                    const drawWrapper = drawWrappers[passId];
+                    if (!drawWrapper) {
                         continue;
                     }
+
+                    if (subMesh.getMaterial(true, passId) !== this || !drawWrapper.defines || !(drawWrapper.defines as MaterialDefines).markAllAsDirty) {
+                        continue;
+                    }
+
                     if (this._materialContext === drawWrapper.materialContext) {
                         func(drawWrapper.defines as MaterialDefines);
                     }
@@ -2142,9 +2159,9 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      */
     public static ParseAlphaMode(parsedMaterial: any, material: Material) {
         if (parsedMaterial._alphaMode !== undefined) {
-            material._alphaMode = Array.isArray(parsedMaterial._alphaMode) ? parsedMaterial._alphaMode : [parsedMaterial._alphaMode];
+            material._alphaMode = Array.isArray(parsedMaterial._alphaMode) ? [...parsedMaterial._alphaMode] : [parsedMaterial._alphaMode];
         } else if (parsedMaterial.alphaMode !== undefined) {
-            material._alphaMode = Array.isArray(parsedMaterial.alphaMode) ? parsedMaterial.alphaMode : [parsedMaterial.alphaMode];
+            material._alphaMode = Array.isArray(parsedMaterial.alphaMode) ? [...parsedMaterial.alphaMode] : [parsedMaterial.alphaMode];
         } else {
             material._alphaMode = [Constants.ALPHA_COMBINE];
         }

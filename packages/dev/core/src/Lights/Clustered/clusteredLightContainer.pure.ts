@@ -28,6 +28,10 @@ import { type RenderTargetWrapper } from "../../Engines/renderTargetWrapper";
 import { RegisterClass } from "core/Misc/typeStore";
 import { Node } from "core/node";
 import { RegisterClusteredLightingSceneComponent } from "./clusteredLightingSceneComponent.pure";
+import { RegisterEnginesExtensionsEngineRawTexture } from "core/Engines/Extensions/engine.rawTexture.pure";
+import { RegisterEnginesExtensionsEngineRenderTarget } from "core/Engines/Extensions/engine.renderTarget.pure";
+import { RegisterEnginesExtensionsEngineRenderTargetTexture } from "core/Engines/Extensions/engine.renderTargetTexture.pure";
+import { RegisterThinInstanceMesh } from "core/Meshes/thinInstanceMesh.pure";
 
 const DefaultDepthSlices = 16;
 const MobileClusteredLightBatchSize = 8;
@@ -236,6 +240,16 @@ export class ClusteredLightContainer extends Light {
         super(name, scene);
         const engine = this.getEngine();
         this._batchSize = ClusteredLightContainer._GetEngineBatchSize(engine);
+
+        // Clustered lighting relies on engine and mesh side effects that are not part of the
+        // pure import baseline. Register them here (idempotently) so the feature works on the
+        // tree-shakeable path without requiring callers to import these extensions manually.
+        // Without this, createRawTexture/createRenderTargetTexture throw and the thin-instance
+        // setters silently no-op, leaving the scene unlit with no error.
+        RegisterEnginesExtensionsEngineRawTexture();
+        RegisterEnginesExtensionsEngineRenderTarget();
+        RegisterEnginesExtensionsEngineRenderTargetTexture();
+        RegisterThinInstanceMesh();
 
         const proxyShader = { vertex: "lightProxy", fragment: "lightProxy" };
         const defines = [`CLUSTLIGHT_BATCH ${this._batchSize}`];
@@ -669,7 +683,7 @@ export class ClusteredLightContainer extends Light {
         return serializationObject;
     }
 
-    protected override _onParsed(parsedLight: any, scene: Scene): void {
+    protected override _onParsed(parsedLight: any, scene: Scene, rootUrl: string = ""): void {
         if (parsedLight.clusteredLights) {
             // Parse child lights first, but defer addLight() until after the loader
             // fixup passes (parent resolution, excluded/included mesh resolution)
@@ -677,7 +691,7 @@ export class ClusteredLightContainer extends Light {
             // which would cause those fixups to miss the child lights.
             const parsedChildLights: Light[] = [];
             for (const parsedChildLight of parsedLight.clusteredLights) {
-                const childLight = Light.Parse(parsedChildLight, scene);
+                const childLight = Light.Parse(parsedChildLight, scene, rootUrl);
                 if (childLight) {
                     parsedChildLights.push(childLight);
                 }

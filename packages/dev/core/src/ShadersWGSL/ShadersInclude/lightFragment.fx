@@ -7,14 +7,13 @@
         #define CUSTOM_LIGHT{X}_COLOR // Use to modify light color. Currently only supports diffuse.
 
         // WARNING: If any changes are made to the lighting equation be sure to also add them to the
-        //          `computeClusteredLighting` functions to ensure consistency when clustered lighting is used.
+        //          `computeClusteredLighting{X}` functions to ensure consistency when clustered lighting is used.
 
         #if defined(PBR) && defined(CLUSTLIGHT{X})
         {
             let sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData, fragmentInputs.vViewDepth), CLUSTLIGHT_SLICES - 1);
-            info = computeClusteredLighting(
+            info = computeClusteredLighting{X}(
                 lightDataTexture{X},
-                &tileMaskBuffer{X},
                 light{X}.vLightData,
                 vec2u(light{X}.vSliceRanges[sliceIndex].xy),
                 viewDirectionW,
@@ -261,7 +260,7 @@
             #elif defined(CLUSTLIGHT{X})
             {
                 let sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData, fragmentInputs.vViewDepth), CLUSTLIGHT_SLICES - 1);
-                info = computeClusteredLighting(lightDataTexture{X}, &tileMaskBuffer{X}, viewDirectionW, normalW, light{X}.vLightData, vec2u(light{X}.vSliceRanges[sliceIndex].xy), glossiness);
+                info = computeClusteredLighting{X}(lightDataTexture{X}, viewDirectionW, normalW, light{X}.vLightData, vec2u(light{X}.vSliceRanges[sliceIndex].xy), glossiness);
             }
             #endif
         #endif
@@ -343,7 +342,7 @@
                         var nextShadow: f32 = 0.;
                         #if defined(SHADOWPCF{X})
                             #if defined(SHADOWLOWQUALITY{X})
-                                nextShadow = computeShadowWithCSMPCF1(index{X}, vPositionFromLight{X}[index{X}], vDepthMetric{X}[index{X}], , shadowTexture{X}Sampler, light{X}.shadowsInfo.x, light{X}.shadowsInfo.w);
+                                nextShadow = computeShadowWithCSMPCF1(index{X}, vPositionFromLight{X}[index{X}], vDepthMetric{X}[index{X}], shadowTexture{X}, shadowTexture{X}Sampler, light{X}.shadowsInfo.x, light{X}.shadowsInfo.w);
                             #elif defined(SHADOWMEDIUMQUALITY{X})
                                 nextShadow = computeShadowWithCSMPCF3(index{X}, vPositionFromLight{X}[index{X}], vDepthMetric{X}[index{X}], shadowTexture{X}, shadowTexture{X}Sampler, light{X}.shadowsInfo.yz, light{X}.shadowsInfo.x, light{X}.shadowsInfo.w);
                             #else

@@ -14,12 +14,19 @@ import {
     FlowGraphSwitchBlock,
     FlowGraphThrottleBlock,
     FlowGraphSetDelayBlock,
+    FlowGraphCancelDelayBlock,
+    FlowGraphGetVariableBlock,
+    FlowGraphSetVariableBlock,
 } from "core/FlowGraph";
 import { FlowGraphBranchBlock } from "core/FlowGraph/Blocks/Execution/ControlFlow/flowGraphBranchBlock";
 import { FlowGraphInteger } from "core/FlowGraph/CustomTypes/flowGraphInteger";
+import { IsDelayActive } from "core/FlowGraph/flowGraphDelayRegistry";
 import { Vector3 } from "core/Maths/math.vector";
 import { Logger } from "core/Misc/logger";
 import { Scene } from "core/scene";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Animation } from "core/Animations/animation";
+import { AnimationGroup } from "core/Animations/animationGroup";
 
 describe("Flow Graph Execution Nodes", () => {
     let engine: Engine;
@@ -43,6 +50,68 @@ describe("Flow Graph Execution Nodes", () => {
         flowGraph = flowGraphCoordinator.createGraph();
         flowGraphContext = flowGraph.createContext();
         new ArcRotateCamera("cam", 0, 0, 0, new Vector3(0, 0, 0), scene);
+    });
+
+    it.each([undefined, false, true])("preserves sequential variable writes unless opted in (%s)", (evaluateInputsBeforeWrite) => {
+        flowGraphContext.setVariable("first", 1);
+        flowGraphContext.setVariable("second", 2);
+        const getFirst = new FlowGraphGetVariableBlock<number>({ variable: "first" });
+        const getSecond = new FlowGraphGetVariableBlock<number>({ variable: "second" });
+        const setVariables = new FlowGraphSetVariableBlock<number>({ variables: ["first", "second"], evaluateInputsBeforeWrite });
+        getSecond.value.connectTo(setVariables.getDataInput("first")!);
+        getFirst.value.connectTo(setVariables.getDataInput("second")!);
+
+        setVariables._execute(flowGraphContext, setVariables.in);
+
+        expect(flowGraphContext.getVariable("first")).toBe(2);
+        expect(flowGraphContext.getVariable("second")).toBe(evaluateInputsBeforeWrite ? 1 : 2);
+    });
+
+    it.each([false, true])("preserves animation cancellation and input evaluation order (%s)", (evaluateInputsBeforeWrite) => {
+        flowGraphContext.setVariable("source", 1);
+        const read = new FlowGraphGetVariableBlock<number>({ variable: "source" });
+        const write = new FlowGraphSetVariableBlock<number>({ variables: ["target"], evaluateInputsBeforeWrite });
+        read.value.connectTo(write.getDataInput("target")!);
+        const animation = new Animation("animated target", "target", 60, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys([
+            { frame: 0, value: 0 },
+            { frame: 60, value: 1 },
+        ]);
+        const group = new AnimationGroup("group", scene);
+        group.addTargetedAnimation(animation, flowGraphContext);
+        flowGraphContext._setGlobalContextVariable("currentlyRunningAnimationGroups", [group.uniqueId]);
+        const stop = vi.spyOn(group, "stop").mockImplementation(() => {
+            flowGraphContext.setVariable("source", 2);
+            return group;
+        });
+
+        write._execute(flowGraphContext, write.in);
+
+        expect(stop).toHaveBeenCalledOnce();
+        expect(flowGraphContext.getVariable("target")).toBe(evaluateInputsBeforeWrite ? 1 : 2);
+        group.dispose();
+    });
+
+    it("reads the single-variable input after animation cancellation", () => {
+        const write = new FlowGraphSetVariableBlock<number>({ variable: "target" });
+        write.getDataInput("value")!.setValue(1, flowGraphContext);
+        const animation = new Animation("animated target", "target", 60, Animation.ANIMATIONTYPE_FLOAT);
+        animation.setKeys([
+            { frame: 0, value: 0 },
+            { frame: 60, value: 1 },
+        ]);
+        const group = new AnimationGroup("group", scene);
+        group.addTargetedAnimation(animation, flowGraphContext);
+        flowGraphContext._setGlobalContextVariable("currentlyRunningAnimationGroups", [group.uniqueId]);
+        vi.spyOn(group, "stop").mockImplementation(() => {
+            write.getDataInput("value")!.setValue(2, flowGraphContext);
+            return group;
+        });
+
+        write._execute(flowGraphContext, write.in);
+
+        expect(flowGraphContext.getVariable("target")).toBe(2);
+        group.dispose();
     });
 
     it("Branch Block", () => {
@@ -116,6 +185,34 @@ describe("Flow Graph Execution Nodes", () => {
         expect(Logger.Log).toHaveBeenNthCalledWith(2, { value: 3 });
         expect(Logger.Log).toHaveBeenNthCalledWith(3, { value: 5 });
         expect(Logger.Log).toHaveBeenNthCalledWith(4, "done");
+    });
+
+    it("ForLoop per-block maxLoopIterations overrides the default without mutating the static", () => {
+        const defaultCap = FlowGraphForLoopBlock.MaxLoopIterations;
+
+        // A block-level cap of 3 must stop the loop after 3 iterations even though the range asks for 10,
+        // and it must not change the process-wide default that every other FlowGraph relies on.
+        const forLoop = new FlowGraphForLoopBlock({ maxLoopIterations: 3 });
+        const sceneReady = new FlowGraphSceneReadyEventBlock();
+        flowGraph.addEventBlock(sceneReady);
+        sceneReady.done.connectTo(forLoop.in);
+        forLoop.startIndex.setValue(0, flowGraphContext);
+        forLoop.endIndex.setValue(10, flowGraphContext);
+        forLoop.step.setValue(1, flowGraphContext);
+
+        const loop = new FlowGraphConsoleLogBlock();
+        forLoop.executionFlow.connectTo(loop.in);
+        forLoop.index.connectTo(loop.message);
+
+        flowGraph.start();
+
+        // 3 body executions (indices 0, 1, 2) then the loop breaks on the cap.
+        expect(Logger.Log).toHaveBeenCalledTimes(3);
+        expect(Logger.Log).toHaveBeenNthCalledWith(1, { value: 0 });
+        expect(Logger.Log).toHaveBeenNthCalledWith(2, { value: 1 });
+        expect(Logger.Log).toHaveBeenNthCalledWith(3, { value: 2 });
+        // The shared static default is untouched.
+        expect(FlowGraphForLoopBlock.MaxLoopIterations).toBe(defaultCap);
     });
 
     it("MultiGate Block", () => {
@@ -202,6 +299,64 @@ describe("Flow Graph Execution Nodes", () => {
         scene.render();
         expect(Logger.Log).toHaveBeenNthCalledWith(1, "custom");
         expect(Logger.Log).toHaveBeenNthCalledWith(2, "custom2");
+    });
+
+    it("Cancel Delay Block cancels the first scheduled delay (index 0)", async () => {
+        const sceneReady = new FlowGraphSceneReadyEventBlock();
+        flowGraph.addEventBlock(sceneReady);
+
+        const timeToWait = 1000;
+
+        // The first delay scheduled in a context is assigned lastDelayIndex 0.
+        const delay = new FlowGraphSetDelayBlock();
+        sceneReady.done.connectTo(delay.in);
+        delay.duration.setValue(timeToWait / 1000, flowGraphContext);
+
+        const onDone = new FlowGraphConsoleLogBlock();
+        onDone.message.setValue("done", flowGraphContext);
+        delay.done.connectTo(onDone.in);
+
+        // Cancel that delay by feeding its lastDelayIndex (0) into CancelDelay.
+        const cancel = new FlowGraphCancelDelayBlock();
+        delay.lastDelayIndex.connectTo(cancel.delayIndex);
+
+        flowGraph.start();
+
+        // The delay is now scheduled with index 0; cancel it before it elapses.
+        cancel._execute(flowGraphContext, cancel.in);
+
+        // Wait past the original duration — the cancelled delay's done must not fire.
+        await new Promise((resolve) => setTimeout(resolve, timeToWait + 30));
+        scene.render();
+
+        expect(Logger.Log).not.toHaveBeenCalledWith("done");
+    });
+
+    it("keeps global delay identities stable when delays are cancelled and fired", () => {
+        const delay = new FlowGraphSetDelayBlock();
+        delay.duration.setValue(0, flowGraphContext);
+
+        delay._preparePendingTasks(flowGraphContext);
+        delay._preparePendingTasks(flowGraphContext);
+        delay._preparePendingTasks(flowGraphContext);
+
+        expect(IsDelayActive(flowGraphContext, 0)).toBe(true);
+        expect(IsDelayActive(flowGraphContext, 1)).toBe(true);
+        expect(IsDelayActive(flowGraphContext, 2)).toBe(true);
+
+        const cancel = new FlowGraphCancelDelayBlock();
+        cancel.delayIndex.setValue(new FlowGraphInteger(1), flowGraphContext);
+        cancel._execute(flowGraphContext, cancel.in);
+
+        scene.render();
+
+        expect(IsDelayActive(flowGraphContext, 0)).toBe(false);
+        expect(IsDelayActive(flowGraphContext, 1)).toBe(false);
+        expect(IsDelayActive(flowGraphContext, 2)).toBe(false);
+        const pendingDelays = flowGraphContext._getGlobalContextVariable("pendingDelays", []);
+        expect(pendingDelays[0]).toBeUndefined();
+        expect(pendingDelays[1]).toBeUndefined();
+        expect(pendingDelays[2]).toBeUndefined();
     });
 
     it("Flip Flop Block", () => {

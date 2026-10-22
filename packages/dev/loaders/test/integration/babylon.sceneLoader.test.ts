@@ -122,6 +122,60 @@ test.describe("Babylon Scene Loader", function () {
             expect(assertionData.lights).toBe(1);
         });
 
+        test("glTF URL preprocessing can resolve parent resource paths", async () => {
+            const routePattern = "**/gltf-parent-uri/**";
+            await page.route(routePattern, async (route) => {
+                await route.fulfill({
+                    body: Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer),
+                    contentType: "application/octet-stream",
+                });
+            });
+
+            try {
+                const rootUrl = `${getGlobalConfig().baseUrl}/gltf-parent-uri/models/nested/`;
+                const assertionData = await page.evaluate(async (rootUrl) => {
+                    const preprocessCalls = new Array<[string, string | undefined]>();
+                    const gltf = {
+                        asset: { version: "2.0" },
+                        scene: 0,
+                        scenes: [{ nodes: [0] }],
+                        nodes: [{ mesh: 0 }],
+                        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+                        accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3", max: [1, 1, 0], min: [0, 0, 0] }],
+                        bufferViews: [{ buffer: 0, byteLength: 36 }],
+                        buffers: [{ byteLength: 36, uri: "../shared/mesh.bin" }],
+                    };
+                    let defaultError: string | undefined;
+                    try {
+                        await BABYLON.ImportMeshAsync(`data:${JSON.stringify(gltf)}`, window.scene!, { rootUrl });
+                    } catch (error) {
+                        defaultError = error instanceof Error ? error.message : String(error);
+                    }
+
+                    const gltfOptions = {
+                        preprocessUrlAsync: (url: string, assetRootUrl?: string) => {
+                            preprocessCalls.push([url, assetRootUrl]);
+                            return Promise.resolve(url);
+                        },
+                    } satisfies GLTFOptions;
+                    const result = await BABYLON.ImportMeshAsync(`data:${JSON.stringify(gltf)}`, window.scene!, {
+                        rootUrl,
+                        pluginOptions: { gltf: gltfOptions },
+                    });
+                    return {
+                        defaultError,
+                        hasTriangle: result.meshes.some((mesh) => mesh.getTotalVertices() === 3),
+                        preprocessCalls,
+                    };
+                }, rootUrl);
+                expect(assertionData.defaultError).toContain("'../shared/mesh.bin' is invalid");
+                expect(assertionData.hasTriangle).toBe(true);
+                expect(assertionData.preprocessCalls).toEqual([[`${rootUrl}../shared/mesh.bin`, rootUrl]]);
+            } finally {
+                await page.unroute(routePattern);
+            }
+        });
+
         test("Load BoomBox with ImportMesh", async () => {
             const assertionData = await page.evaluate(() => {
                 return BABYLON.SceneLoader.ImportMeshAsync(null, "https://playground.babylonjs.com/scenes/BoomBox/", "BoomBox.gltf", window.scene).then((result) => {
@@ -250,9 +304,12 @@ test.describe("Babylon Scene Loader", function () {
                 });
 
                 // promises.push(
-                BABYLON.SceneLoader.AppendAsync("https://playground.babylonjs.com/scenes/BoomBox/", "BoomBox.gltf", window.scene).then(() => {
-                    ready = true;
-                });
+                BABYLON.SceneLoader.AppendAsync("https://playground.babylonjs.com/scenes/BoomBox/", "BoomBox.gltf", window.scene)
+                    .then(() => {
+                        ready = true;
+                    })
+                    // Disposing the loader mid-load rejects the load promise; swallow it so it does not surface as an unhandled rejection.
+                    .catch(() => {});
                 // );
 
                 return Promise.all(promises);
@@ -393,6 +450,78 @@ test.describe("Babylon Scene Loader", function () {
             expect(assertionData.influenceAnimations, "influenceAnimations").toBe(2);
             expect(assertionData.rotationAnimations, "rotationAnimations").toBe(4);
             expect(assertionData.positionAnimations, "positionAnimations").toBe(1);
+        });
+
+        test("Load Alien with default morph target influencer pinning", async () => {
+            // By default the glTF loader pins numMaxInfluencers (and disables optimizeInfluencers) so the morph
+            // shader is compiled once and does not recompile when an animated influence passes through zero.
+            const assertionData = await page.evaluate(() => {
+                return BABYLON.SceneLoader.ImportMeshAsync(null, "https://assets.babylonjs.com/meshes/Alien/", "Alien.gltf", window.scene).then(() => {
+                    const manager = (window.scene!.getMeshByName("AlienHead") as any).morphTargetManager;
+                    return {
+                        numTargets: manager.numTargets,
+                        numMaxInfluencers: manager.numMaxInfluencers,
+                        optimizeInfluencers: manager.optimizeInfluencers,
+                    };
+                });
+            });
+            expect(assertionData.numTargets, "numTargets").toBe(2);
+            expect(assertionData.numMaxInfluencers, "numMaxInfluencers").toBe(2);
+            expect(assertionData.optimizeInfluencers, "optimizeInfluencers").toBe(false);
+        });
+
+        test("Load Alien with useMaxMorphTargetInfluencers disabled", async () => {
+            // Opting out restores the previous behavior: numMaxInfluencers stays 0 and only active influencers
+            // drive the shader.
+            const assertionData = await page.evaluate(() => {
+                BABYLON.SceneLoader.OnPluginActivatedObservable.addOnce((loader) => {
+                    if (loader.name === "gltf") {
+                        (loader as any).useMaxMorphTargetInfluencers = false;
+                    }
+                });
+                return BABYLON.SceneLoader.ImportMeshAsync(null, "https://assets.babylonjs.com/meshes/Alien/", "Alien.gltf", window.scene).then(() => {
+                    const manager = (window.scene!.getMeshByName("AlienHead") as any).morphTargetManager;
+                    return {
+                        numMaxInfluencers: manager.numMaxInfluencers,
+                        optimizeInfluencers: manager.optimizeInfluencers,
+                    };
+                });
+            });
+            expect(assertionData.numMaxInfluencers, "numMaxInfluencers").toBe(0);
+            expect(assertionData.optimizeInfluencers, "optimizeInfluencers").toBe(true);
+        });
+
+        test("Load Alien in vertex-attribute morph mode beyond the influencer cap leaves morph influencers unpinned", async () => {
+            // When morph targets fall back to vertex attributes and the target count exceeds
+            // MaxActiveMorphTargetsInVertexAttributeMode, the active set is hard-capped, so the loader must NOT pin
+            // numMaxInfluencers (that would make NUM_MORPH_INFLUENCERS exceed the bound attributes). Force that path
+            // by disabling texture storage and lowering the cap below AlienHead's two targets.
+            const assertionData = await page.evaluate(() => {
+                const previousEnableTextureStorage = BABYLON.MorphTargetManager.EnableTextureStorage;
+                const previousMaxActive = BABYLON.MorphTargetManager.MaxActiveMorphTargetsInVertexAttributeMode;
+                BABYLON.MorphTargetManager.EnableTextureStorage = false;
+                BABYLON.MorphTargetManager.MaxActiveMorphTargetsInVertexAttributeMode = 1;
+                return BABYLON.SceneLoader.ImportMeshAsync(null, "https://assets.babylonjs.com/meshes/Alien/", "Alien.gltf", window.scene)
+                    .then(() => {
+                        const manager = (window.scene!.getMeshByName("AlienHead") as any).morphTargetManager;
+                        return {
+                            numTargets: manager.numTargets,
+                            isUsingTextureForTargets: manager.isUsingTextureForTargets,
+                            numMaxInfluencers: manager.numMaxInfluencers,
+                            optimizeInfluencers: manager.optimizeInfluencers,
+                        };
+                    })
+                    .finally(() => {
+                        BABYLON.MorphTargetManager.EnableTextureStorage = previousEnableTextureStorage;
+                        BABYLON.MorphTargetManager.MaxActiveMorphTargetsInVertexAttributeMode = previousMaxActive;
+                    });
+            });
+            expect(assertionData.numTargets, "numTargets").toBe(2);
+            expect(assertionData.isUsingTextureForTargets, "isUsingTextureForTargets").toBe(false);
+            // Guard: numTargets (2) exceeds the cap (1) and texture storage is off, so the loader leaves the
+            // morph manager unpinned (previous behavior) to avoid an attribute/define mismatch.
+            expect(assertionData.numMaxInfluencers, "numMaxInfluencers").toBe(0);
+            expect(assertionData.optimizeInfluencers, "optimizeInfluencers").toBe(true);
         });
 
         test("Load LevelOfDetail", async () => {

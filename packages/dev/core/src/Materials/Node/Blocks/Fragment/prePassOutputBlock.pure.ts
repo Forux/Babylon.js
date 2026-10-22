@@ -160,6 +160,7 @@ export class PrePassOutputBlock extends NodeMaterialBlock {
         const vec4 = state._getShaderType(NodeMaterialBlockConnectionPointTypes.Vector4);
         const isWebGPU = state.shaderLanguage === ShaderLanguage.WGSL;
         state._emitFunctionFromInclude("helperFunctions", comments);
+        state._emitUniformFromString("meshBlendTag", NodeMaterialBlockConnectionPointTypes.Int, "PREPASS_MESH_BLEND_TAG");
 
         state.compilationString += `#if defined(PREPASS)\r\n`;
         state.compilationString += isWebGPU ? `var fragData: array<vec4<f32>, SCENE_MRT_COUNT>;\r\n` : `vec4 fragData[SCENE_MRT_COUNT];\r\n`;
@@ -174,10 +175,10 @@ export class PrePassOutputBlock extends NodeMaterialBlock {
         state.compilationString += `#endif\r\n`;
         state.compilationString += `#ifdef PREPASS_SCREENSPACE_DEPTH\r\n`;
         if (screenDepth.connectedPoint) {
-            state.compilationString += ` gl_FragData[PREPASS_SCREENSPACE_DEPTH_INDEX] = vec4(${screenDepth.associatedVariableName}, 0.0, 0.0, 1.0);\r\n`;
+            state.compilationString += ` fragData[PREPASS_SCREENSPACE_DEPTH_INDEX] = ${vec4}(${screenDepth.associatedVariableName}, 0.0, 0.0, 1.0);\r\n`;
         } else {
             // We have to write something on the viewDepth output or it will raise a gl error
-            state.compilationString += ` gl_FragData[PREPASS_SCREENSPACE_DEPTH_INDEX] = vec4(0.0, 0.0, 0.0, 0.0);\r\n`;
+            state.compilationString += ` fragData[PREPASS_SCREENSPACE_DEPTH_INDEX] = ${vec4}(0.0, 0.0, 0.0, 0.0);\r\n`;
         }
         state.compilationString += `#endif\r\n`;
         state.compilationString += `#ifdef PREPASS_POSITION\r\n`;
@@ -192,12 +193,12 @@ export class PrePassOutputBlock extends NodeMaterialBlock {
         state.compilationString += `#endif\r\n`;
         state.compilationString += `#ifdef PREPASS_LOCAL_POSITION\r\n`;
         if (localPosition.connectedPoint) {
-            state.compilationString += ` gl_FragData[PREPASS_LOCAL_POSITION_INDEX] = vec4(${localPosition.associatedVariableName}.rgb, ${
+            state.compilationString += ` fragData[PREPASS_LOCAL_POSITION_INDEX] = ${vec4}(${localPosition.associatedVariableName}.rgb, ${
                 localPosition.connectedPoint.type === NodeMaterialBlockConnectionPointTypes.Vector4 ? localPosition.associatedVariableName + ".a" : "1.0"
             });\r\n`;
         } else {
             // We have to write something on the position output or it will raise a gl error
-            state.compilationString += ` gl_FragData[PREPASS_LOCAL_POSITION_INDEX] = vec4(0.0, 0.0, 0.0, 0.0);\r\n`;
+            state.compilationString += ` fragData[PREPASS_LOCAL_POSITION_INDEX] = ${vec4}(0.0, 0.0, 0.0, 0.0);\r\n`;
         }
         state.compilationString += `#endif\r\n`;
         state.compilationString += `#ifdef PREPASS_NORMAL\r\n`;
@@ -212,12 +213,12 @@ export class PrePassOutputBlock extends NodeMaterialBlock {
         state.compilationString += `#endif\r\n`;
         state.compilationString += `#ifdef PREPASS_WORLD_NORMAL\r\n`;
         if (worldNormal.connectedPoint) {
-            state.compilationString += ` gl_FragData[PREPASS_WORLD_NORMAL_INDEX] = vec4(${worldNormal.associatedVariableName}.rgb, ${
+            state.compilationString += ` fragData[PREPASS_WORLD_NORMAL_INDEX] = ${vec4}(${worldNormal.associatedVariableName}.rgb, ${
                 worldNormal.connectedPoint.type === NodeMaterialBlockConnectionPointTypes.Vector4 ? worldNormal.associatedVariableName + ".a" : "1.0"
             });\r\n`;
         } else {
             // We have to write something on the normal output or it will raise a gl error
-            state.compilationString += ` gl_FragData[PREPASS_WORLD_NORMAL_INDEX] = vec4(0.0, 0.0, 0.0, 0.0);\r\n`;
+            state.compilationString += ` fragData[PREPASS_WORLD_NORMAL_INDEX] = ${vec4}(0.0, 0.0, 0.0, 0.0);\r\n`;
         }
         state.compilationString += `#endif\r\n`;
         state.compilationString += `#ifdef PREPASS_REFLECTIVITY\r\n`;
@@ -251,27 +252,25 @@ export class PrePassOutputBlock extends NodeMaterialBlock {
         }
         state.compilationString += `#endif\r\n`;
 
-        state.compilationString += `#if SCENE_MRT_COUNT > 1\r\n`;
-        state.compilationString += `${this._getFragData(isWebGPU, 1)} = fragData[1];\r\n`;
-        state.compilationString += `#endif\r\n`;
-        state.compilationString += `#if SCENE_MRT_COUNT > 2\r\n`;
-        state.compilationString += `${this._getFragData(isWebGPU, 2)} = fragData[2];\r\n`;
-        state.compilationString += `#endif\r\n`;
-        state.compilationString += `#if SCENE_MRT_COUNT > 3\r\n`;
-        state.compilationString += `${this._getFragData(isWebGPU, 3)} = fragData[3];\r\n`;
-        state.compilationString += `#endif\r\n`;
-        state.compilationString += `#if SCENE_MRT_COUNT > 4\r\n`;
-        state.compilationString += `${this._getFragData(isWebGPU, 4)} = fragData[4];\r\n`;
-        state.compilationString += `#endif\r\n`;
-        state.compilationString += `#if SCENE_MRT_COUNT > 5\r\n`;
-        state.compilationString += `${this._getFragData(isWebGPU, 5)} = fragData[5];\r\n`;
-        state.compilationString += `#endif\r\n`;
-        state.compilationString += `#if SCENE_MRT_COUNT > 6\r\n`;
-        state.compilationString += `${this._getFragData(isWebGPU, 6)} = fragData[6];\r\n`;
-        state.compilationString += `#endif\r\n`;
-        state.compilationString += `#if SCENE_MRT_COUNT > 7\r\n`;
-        state.compilationString += `${this._getFragData(isWebGPU, 7)} = fragData[7];\r\n`;
-        state.compilationString += `#endif\r\n`;
+        for (let index = 0; index < 8; index++) {
+            state.compilationString += `#if SCENE_MRT_COUNT > ${index} && (!defined(PREPASS_COLOR) || PREPASS_COLOR_INDEX != ${index}) && (!defined(PREPASS_OBJECT_ID) || PREPASS_OBJECT_ID_INDEX != ${index}) && (!defined(PREPASS_MESH_BLEND_TAG) || PREPASS_MESH_BLEND_TAG_INDEX != ${index})\r\n`;
+            state.compilationString += isWebGPU
+                ? `${this._getFragData(true, index)} = fragData[${index}];\r\n`
+                : `WRITE_GEOMETRY_FRAGMENT_OUTPUT(${index}, fragData[${index}]);\r\n`;
+            state.compilationString += `#endif\r\n`;
+        }
+
+        if (isWebGPU) {
+            for (let index = 0; index < 8; index++) {
+                state.compilationString += `#if defined(PREPASS_MESH_BLEND_TAG) && PREPASS_MESH_BLEND_TAG_INDEX == ${index}\r\n`;
+                state.compilationString += `fragmentOutputs.fragData${index} = vec4u(u32(uniforms.meshBlendTag), 0u, 0u, 0u);\r\n`;
+                state.compilationString += `#endif\r\n`;
+            }
+        } else {
+            state.compilationString += `#ifdef PREPASS_MESH_BLEND_TAG\r\n`;
+            state.compilationString += `meshBlendTagOutput = uvec4(uint(meshBlendTag), 0u, 0u, 0u);\r\n`;
+            state.compilationString += `#endif\r\n`;
+        }
 
         state.compilationString += `#endif\r\n`;
 

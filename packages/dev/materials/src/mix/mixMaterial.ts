@@ -17,7 +17,7 @@ import { type SubMesh } from "core/Meshes/subMesh";
 import { type Mesh } from "core/Meshes/mesh";
 import { Scene } from "core/scene";
 import { RegisterClass } from "core/Misc/typeStore";
-import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { _ShaderImportLoader } from "core/Misc/shaderImportLoader";
 
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
 import { AddClipPlaneUniforms, BindClipPlane } from "core/Materials/clipPlaneMaterialHelper";
@@ -77,12 +77,12 @@ export class MixMaterial extends PushMaterial {
     @serializeAsTexture("mixTexture1")
     private _mixTexture1: BaseTexture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public mixTexture1: BaseTexture;
+    public accessor mixTexture1: BaseTexture;
 
     @serializeAsTexture("mixTexture2")
     private _mixTexture2: BaseTexture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public mixTexture2: BaseTexture;
+    public accessor mixTexture2: BaseTexture;
 
     /**
      * Diffuse textures
@@ -91,42 +91,42 @@ export class MixMaterial extends PushMaterial {
     @serializeAsTexture("diffuseTexture1")
     private _diffuseTexture1: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTexture1: Texture;
+    public accessor diffuseTexture1: Texture;
 
     @serializeAsTexture("diffuseTexture2")
     private _diffuseTexture2: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTexture2: Texture;
+    public accessor diffuseTexture2: Texture;
 
     @serializeAsTexture("diffuseTexture3")
     private _diffuseTexture3: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTexture3: Texture;
+    public accessor diffuseTexture3: Texture;
 
     @serializeAsTexture("diffuseTexture4")
     private _diffuseTexture4: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTexture4: Texture;
+    public accessor diffuseTexture4: Texture;
 
     @serializeAsTexture("diffuseTexture1")
     private _diffuseTexture5: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTexture5: Texture;
+    public accessor diffuseTexture5: Texture;
 
     @serializeAsTexture("diffuseTexture2")
     private _diffuseTexture6: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTexture6: Texture;
+    public accessor diffuseTexture6: Texture;
 
     @serializeAsTexture("diffuseTexture3")
     private _diffuseTexture7: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTexture7: Texture;
+    public accessor diffuseTexture7: Texture;
 
     @serializeAsTexture("diffuseTexture4")
     private _diffuseTexture8: Texture;
     @expandToProperty("_markAllSubMeshesAsTexturesDirty")
-    public diffuseTexture8: Texture;
+    public accessor diffuseTexture8: Texture;
 
     /**
      * Uniforms
@@ -144,14 +144,17 @@ export class MixMaterial extends PushMaterial {
     @serialize("disableLighting")
     private _disableLighting = false;
     @expandToProperty("_markAllSubMeshesAsLightsDirty")
-    public disableLighting: boolean;
+    public accessor disableLighting: boolean;
 
     @serialize("maxSimultaneousLights")
     private _maxSimultaneousLights = 4;
     @expandToProperty("_markAllSubMeshesAsLightsDirty")
-    public maxSimultaneousLights: number;
+    public accessor maxSimultaneousLights: number;
 
-    private _shadersLoaded = false;
+    private static readonly _ShaderLoader = /*#__PURE__*/ new _ShaderImportLoader(
+        () => [import("./mix.vertex"), import("./mix.fragment")],
+        () => [import("./wgsl/mix.vertex"), import("./wgsl/mix.fragment")]
+    );
 
     /**
      * Instantiates a Mix Material in the given scene
@@ -377,17 +380,7 @@ export class MixMaterial extends PushMaterial {
                         onError: this.onError,
                         indexParameters: { maxSimultaneousLights: this.maxSimultaneousLights },
                         shaderLanguage: this._shaderLanguage,
-                        extraInitializationsAsync: this._shadersLoaded
-                            ? undefined
-                            : async () => {
-                                  if (this.shaderLanguage === ShaderLanguage.WGSL) {
-                                      await Promise.all([import("./wgsl/mix.vertex"), import("./wgsl/mix.fragment")]);
-                                  } else {
-                                      await Promise.all([import("./mix.vertex"), import("./mix.fragment")]);
-                                  }
-
-                                  this._shadersLoaded = true;
-                              },
+                        extraInitializationsAsync: MixMaterial._ShaderLoader.getLoadCallback(this._shaderLanguage),
                     },
                     engine
                 ),

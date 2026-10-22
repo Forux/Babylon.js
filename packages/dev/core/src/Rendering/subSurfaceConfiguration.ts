@@ -1,7 +1,7 @@
 import { Logger } from "../Misc/logger";
 import { type Scene } from "../scene";
-import { Color3, Color4 } from "../Maths/math.color";
-import { SubSurfaceScatteringPostProcess } from "../PostProcesses/subSurfaceScatteringPostProcess";
+import { Color3, Color4 } from "../Maths/math.color.pure";
+import { SubSurfaceScatteringPostProcess } from "../PostProcesses/subSurfaceScatteringPostProcess.pure";
 import { SceneComponentConstants } from "../sceneComponent";
 import { type PrePassEffectConfiguration } from "./prePassEffectConfiguration";
 import { _WarnImport } from "../Misc/devTools";
@@ -131,7 +131,7 @@ export class SubSurfaceConfiguration implements PrePassEffectConfiguration {
             }
         }
 
-        this._ssDiffusionS.push(color.r, color.b, color.g);
+        this._ssDiffusionS.push(color.r, color.g, color.b);
         this._ssDiffusionD.push(Math.max(Math.max(color.r, color.b), color.g));
         this._ssFilterRadii.push(this.getDiffusionProfileParameters(color));
         this.ssDiffusionProfileColors.push(color);

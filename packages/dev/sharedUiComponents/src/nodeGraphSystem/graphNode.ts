@@ -14,7 +14,13 @@ import { type INodeData } from "./interfaces/nodeData";
 import { type IPortData } from "./interfaces/portData";
 import * as localStyles from "./graphNode.module.scss";
 import * as commonStyles from "./common.module.scss";
-import { type IEditablePropertyListOption, type IEditablePropertyOption, type IPropertyDescriptionForEdition, PropertyTypeForEdition } from "core/Decorators/nodeDecorator";
+import {
+    type IEditablePropertyListOption,
+    type IEditablePropertyOption,
+    type IPropertyDescriptionForEdition,
+    GetEditableProperties,
+    PropertyTypeForEdition,
+} from "core/Decorators/nodeDecorator";
 import { ForceRebuild } from "./automaticProperties";
 import dropdownArrowIcon from "../imgs/dropdownArrowIcon_white.svg";
 import { BuildFloatUI } from "./tools";
@@ -940,20 +946,12 @@ export class GraphNode {
         }
 
         // Options
-        const propStore: IPropertyDescriptionForEdition[] = this.content.data._propStore;
-        if (propStore) {
+        const propStore: IPropertyDescriptionForEdition[] = GetEditableProperties(this.content.data);
+        if (propStore.length) {
             const source = this.content.data;
 
-            const classes: string[] = [];
-
-            let proto = Object.getPrototypeOf(source);
-            while (proto && proto.getClassName) {
-                classes.push(proto.getClassName());
-                proto = Object.getPrototypeOf(proto);
-            }
-
-            for (const { propertyName, displayName, type, options, className } of propStore) {
-                if (!options || !options.embedded || classes.indexOf(className) === -1) {
+            for (const { propertyName, displayName, type, options } of propStore) {
+                if (!options || !options.embedded) {
                     continue;
                 }
 
@@ -1072,7 +1070,11 @@ export class GraphNode {
         };
     }
 
-    public dispose() {
+    /**
+     * Disposes this visual graph node.
+     * @param disposeContent - Whether to dispose the underlying node content and disconnect links.
+     */
+    public dispose(disposeContent = true) {
         if (this._stateManager.activeNode === this) {
             this._stateManager.activeNode = null;
         }
@@ -1080,8 +1082,10 @@ export class GraphNode {
             this._displayManager.onDispose(this.content, this._stateManager);
         }
 
-        // notify frame observers that this node is being deleted
-        this._stateManager.onGraphNodeRemovalObservable.notifyObservers(this);
+        if (disposeContent) {
+            // notify frame observers that this node is being deleted
+            this._stateManager.onGraphNodeRemovalObservable.notifyObservers(this);
+        }
 
         if (this._onSelectionChangedObserver) {
             this._stateManager.onSelectionChangedObservable.remove(this._onSelectionChangedObserver);
@@ -1117,9 +1121,11 @@ export class GraphNode {
 
         const links = this._links.slice(0);
         for (const link of links) {
-            link.dispose();
+            link.dispose(disposeContent, disposeContent);
         }
 
-        this.content.dispose();
+        if (disposeContent) {
+            this.content.dispose();
+        }
     }
 }

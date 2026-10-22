@@ -6,6 +6,7 @@ export * from "./standardRenderingPipeline";
 export * from "./ssrRenderingPipeline";
 export * from "./taaRenderingPipeline";
 export * from "./taaRenderingPipelineAdvanced";
+export * from "./fsr1RenderingPipeline";
 
 // SSAO2 shaders
 import "../../../Shaders/ssao2.fragment";
@@ -27,3 +28,9 @@ import "../../../Shaders/taaAdvanced.fragment";
 import "../../../Shaders/casSharpen.fragment";
 import "../../../Shaders/taa.fragment";
 import "../../../ShadersWGSL/taa.fragment";
+
+// FSR 1 shaders
+import "../../../Shaders/fsr1Upscale.fragment";
+import "../../../Shaders/fsr1Sharpen.fragment";
+import "../../../ShadersWGSL/fsr1Upscale.fragment";
+import "../../../ShadersWGSL/fsr1Sharpen.fragment";

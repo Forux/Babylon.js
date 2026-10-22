@@ -44,6 +44,22 @@ You should read the [how to contribute documentation](https://doc.babylonjs.com/
 
 If you intend to only update the doc, this [documentation](https://doc.babylonjs.com/contribute/contributeToDocs/) would detail the process.
 
+### Building during development
+
+Start with `npm run build:dev` to process assets and shaders, compile the TypeScript projects, and generate the Babylon server's combined declarations.
+
+After that initial build, choose the command that matches your work:
+
+-   `npm run build:source` incrementally compiles the TypeScript projects once.
+-   `npm run watch:source:dev` continuously rebuilds those projects as their sources change.
+-   `npm run watch:dev` watches TypeScript sources, assets/shaders, and the server's combined declarations together.
+
+The source-only commands do not process assets/shaders or regenerate the server's combined declarations. Use `npm run build:dev` when you need those outputs refreshed, and keep the complete build as your final PR validation.
+
+Watchers use Chokidar 4: watch directories and filter file types rather than passing glob patterns. Use predicates or regular expressions for `ignored` options, not glob strings. This keeps newly added files and subdirectories discoverable.
+
+After building the UMD bundles, `npm run test:escheck` checks their ES2015 script syntax with the shared Acorn-based `scripts/checkEcmaVersion.mjs` checker. A missing bundle or unsupported syntax fails the check.
+
 To validate your PR, please follow these steps:
 
 -   Run `npm run build:dev` locally and make sure that no error is generated
@@ -60,25 +76,3 @@ In order to not bloat the core engine with unwanted or unnecessary features (tha
 -   Does this feature already exist in a similar framework?
 
 If your PR does not fall into the core category you can consider using our [Extensions repo](https://github.com/BabylonJS/Extensions) for more high level features.
-
-## Managing Cloud Agents (GitHub Agentic Workflows)
-
-This repository uses [GitHub Agentic Workflows](https://github.com/github/gh-aw) to run AI-powered automation in GitHub Actions. The workflow definitions live in `.github/workflows/*.md` files and are compiled to `.lock.yml` files before they can run.
-
-If you want to create, update, or test these cloud agent workflows, we recommend installing the `gh-aw` CLI extension first:
-
-```bash
-gh extension install github/gh-aw
-```
-
-You can then compile, validate, and test workflows locally before checking them in. For example, to test a workflow from your working branch without merging to `main`:
-
-```bash
-# Compile your workflow changes
-gh aw compile
-
-# Run a workflow from your current branch
-gh workflow run <workflow-name>.lock.yml --ref <your-branch>
-```
-
-> **Note:** The `gh-aw` extension is optional. It is only needed if you are working on the agent workflow definitions themselves. It is not required for general Babylon.js development.

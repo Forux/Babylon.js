@@ -12,6 +12,7 @@ import { SceneComponentConstants, type ISceneComponent } from "../sceneComponent
 import { BoundingBox } from "../Culling/boundingBox";
 import { type Effect } from "../Materials/effect.pure";
 import { Material } from "../Materials/material.pure";
+import { MaterialHelperGeometryRendering } from "../Materials/materialHelper.geometryrendering";
 import { ShaderMaterial } from "../Materials/shaderMaterial.pure";
 import { type DataBuffer } from "../Buffers/dataBuffer";
 import { Color3 } from "../Maths/math.color.pure";
@@ -326,7 +327,7 @@ export class BoundingBoxRenderer implements ISceneComponent {
      * @param renderingGroupId defines the rendering group to render
      */
     public render(renderingGroupId: number): void {
-        if (this.renderList.length === 0 || !this.enabled) {
+        if (this.renderList.length === 0 || !this.enabled || !MaterialHelperGeometryRendering._BindColorAttachments(this.scene.getEngine())) {
             return;
         }
 
@@ -577,13 +578,12 @@ export class BoundingBoxRenderer implements ISceneComponent {
 
             // Directly update the matrix values in column-major order
             m[0] = diff._x; // Scale X
-            m[3] = median._x; // Translate X
-
             m[5] = diff._y; // Scale Y
-            m[7] = median._y; // Translate Y
-
             m[10] = diff._z; // Scale Z
-            m[11] = median._z; // Translate Z
+
+            m[12] = median._x; // Translate X
+            m[13] = median._y; // Translate Y
+            m[14] = median._z; // Translate Z
 
             const offset = instancesCount * 16;
             // Multiply into Float64 temp matrix, subtract offset in Float64, then copy to Float32 buffer

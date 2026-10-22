@@ -95,6 +95,11 @@ export class Constants {
      */
     public static readonly ALPHA_DUAL_SRC0_ADD_SRC1xDST = 20;
 
+    /**
+     * Defines that alpha blending is COLOR=SRC, ALPHA=SRC_ALPHA + (1 - SRC_ALPHA) * DEST_ALPHA
+     */
+    public static readonly ALPHA_REPLACE_COLOR = 21;
+
     /** Defines that alpha blending equation a SUM */
     public static readonly ALPHA_EQUATION_ADD = 0;
     /** Defines that alpha blending equation a SUBSTRACTION */
@@ -847,6 +852,17 @@ export class Constants {
      */
     public static readonly PREPASS_IRRADIANCE_TEXTURE_TYPE = 14;
 
+    /**
+     * Constant used to retrieve the object ID texture index in geometry rendering textures.
+     * Object IDs are stored as 24-bit RGB values or 8-bit RED values, depending on the texture format.
+     */
+    public static readonly PREPASS_OBJECT_ID_TEXTURE_TYPE = 15;
+
+    /**
+     * Constant used to retrieve the packed mesh-blending tag texture index in geometry rendering textures.
+     */
+    public static readonly PREPASS_MESH_BLEND_TAG_TEXTURE_TYPE = 16;
+
     /** Flag to create a readable buffer (the buffer can be the source of a copy) */
     public static readonly BUFFER_CREATIONFLAG_READ = 1;
     /** Flag to create a writable buffer (the buffer can be the destination of a copy) */
@@ -1064,6 +1080,11 @@ export class Constants {
      * The float type.
      */
     public static FLOAT = 5126;
+
+    /**
+     * The half float type.
+     */
+    public static HALF_FLOAT = 5131;
 
     /**
      * Positions

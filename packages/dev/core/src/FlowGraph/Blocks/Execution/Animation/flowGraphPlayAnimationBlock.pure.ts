@@ -7,8 +7,21 @@ import { RichTypeAny, RichTypeNumber, RichTypeBoolean } from "../../../flowGraph
 import { type IFlowGraphBlockConfiguration } from "../../../flowGraphBlock";
 import { AnimationGroup } from "core/Animations/animationGroup.pure";
 import { type Animation } from "core/Animations/animation.pure";
+import { type IAnimatable } from "core/Animations/animatable.interface";
 import { FlowGraphBlockNames } from "../../flowGraphBlockNames";
 import { RegisterClass } from "../../../../Misc/typeStore";
+import { RemoveFlowGraphAnimationGroupObservers, type IFlowGraphAnimationObserverSet } from "../../../flowGraphAnimationHelpers";
+export { RemoveFlowGraphAnimationGroupObservers } from "../../../flowGraphAnimationHelpers";
+
+/**
+ * Configuration for playing an animation.
+ */
+export interface IFlowGraphPlayAnimationBlockConfiguration extends IFlowGraphBlockConfiguration {
+    /**
+     * Whether animation-group playback uses the unbounded KHR_interactivity timeline.
+     */
+    useVirtualTimeline?: boolean;
+}
 
 /**
  * @experimental
@@ -59,6 +72,12 @@ export class FlowGraphPlayAnimationBlock extends FlowGraphAsyncExecutionBlock {
     public readonly animation: FlowGraphDataConnection<Animation | Animation[]>;
 
     /**
+     * Input connection: Optional targets matching the animation array in order.
+     * When supplied, these replace the single object target. Ignored when animationGroup is supplied.
+     */
+    public readonly animationTargets: FlowGraphDataConnection<IAnimatable[] | undefined>;
+
+    /**
      * Input connection: The target object that will be animated. If animation group is provided this input will be ignored.
      */
     public readonly object: FlowGraphDataConnection<any>;
@@ -67,7 +86,7 @@ export class FlowGraphPlayAnimationBlock extends FlowGraphAsyncExecutionBlock {
         /**
          * the configuration of the block
          */
-        public override config?: IFlowGraphBlockConfiguration
+        public override config?: IFlowGraphPlayAnimationBlockConfiguration
     ) {
         super(config, ["animationLoop", "animationEnd", "animationGroupLoop"]);
 
@@ -82,6 +101,7 @@ export class FlowGraphPlayAnimationBlock extends FlowGraphAsyncExecutionBlock {
         this.currentAnimationGroup = this.registerDataOutput("currentAnimationGroup", RichTypeAny);
         this.animationGroup = this.registerDataInput("animationGroup", RichTypeAny, config?.animationGroup);
         this.animation = this.registerDataInput("animation", RichTypeAny);
+        this.animationTargets = this.registerDataInput("animationTargets", RichTypeAny);
         this.object = this.registerDataInput("object", RichTypeAny);
     }
 
@@ -89,11 +109,56 @@ export class FlowGraphPlayAnimationBlock extends FlowGraphAsyncExecutionBlock {
      * @internal
      * @param context
      */
+    public override _startPendingTasks(context: FlowGraphContext): void {
+        if (context._getExecutionVariable(this, "_initialized", false)) {
+            this._cancelPendingTasks(context);
+            this._resetAfterCanceled(context);
+        }
+
+        if (!this._tryPreparePendingTasks(context)) {
+            return;
+        }
+        context._addPendingBlock(this);
+        context._setExecutionVariable(this, "_initialized", true);
+        this.out._activateSignal(context);
+    }
+
+    /**
+     * @internal
+     * @param context the graph context
+     */
     public override _preparePendingTasks(context: FlowGraphContext): void {
-        const ag = this.animationGroup.getValue(context);
-        const animation = this.animation.getValue(context);
+        this._tryPreparePendingTasks(context);
+    }
+
+    /**
+     * Prepares and starts the animation, reporting whether it could be started. Invalid inputs
+     * activate `err` and return false, so the caller neither activates `out` nor registers the
+     * block as pending.
+     * @param context the graph context
+     * @returns whether the animation was prepared and started successfully
+     */
+    private _tryPreparePendingTasks(context: FlowGraphContext): boolean {
+        let ag: AnimationGroup;
+        let animation: Animation | Animation[];
+        let animationTargets: IAnimatable[] | undefined;
+        try {
+            ag = this.animationGroup.getValue(context);
+            animation = this.animation.getValue(context);
+            animationTargets = ag ? undefined : this.animationTargets.getValue(context);
+        } catch (error) {
+            this._reportError(context, error);
+            return false;
+        }
         if (!ag && !animation) {
-            return this._reportError(context, "No animation or animation group provided");
+            this._reportError(context, "No animation or animation group provided");
+            return false;
+        } else if (!ag && Array.isArray(animation) && animation.length === 0) {
+            this._reportError(context, "Animation array is empty");
+            return false;
+        } else if (ag && ag.targetedAnimations.length === 0) {
+            this._reportError(context, "Animation group has no targeted animations");
+            return false;
         } else {
             // if an animation group was already created, dispose it and create a new one
             const currentAnimationGroup = this.currentAnimationGroup.getValue(context);
@@ -101,52 +166,149 @@ export class FlowGraphPlayAnimationBlock extends FlowGraphAsyncExecutionBlock {
                 currentAnimationGroup.dispose();
             }
             let animationGroupToUse = ag;
+            let isInterpolation = false;
+            let interpolationAnimationsArray: Animation[] | undefined;
+            let interpolationTarget: any;
             // check which animation to use. If no animationGroup was defined and an animation was provided, use the animation
             if (animation && !animationGroupToUse) {
-                const target = this.object.getValue(context);
-                if (!target) {
-                    return this._reportError(context, "No target object provided");
-                }
+                const target = animationTargets === undefined ? this.object.getValue(context) : undefined;
                 const animationsArray = Array.isArray(animation) ? animation : [animation];
+                if (animationTargets !== undefined && (!Array.isArray(animationTargets) || animationTargets.length !== animationsArray.length)) {
+                    this._reportError(context, "Animation targets must match the animation array.");
+                    return false;
+                }
+                if (!animationTargets && !target) {
+                    this._reportError(context, "No target object provided");
+                    return false;
+                }
+                if (animationTargets) {
+                    for (const animationTarget of animationTargets) {
+                        if (!animationTarget) {
+                            this._reportError(context, "No target object provided");
+                            return false;
+                        }
+                    }
+                }
                 const name = animationsArray[0].name;
-                animationGroupToUse = new AnimationGroup("flowGraphAnimationGroup-" + name + "-" + target.name, context.configuration.scene);
-                let isInterpolation = false;
+                animationGroupToUse = new AnimationGroup("flowGraphAnimationGroup-" + name + "-" + (target?.name ?? "targets"), context.configuration.scene);
                 const interpolationAnimations = context._getGlobalContextVariable("interpolationAnimations", []) as number[];
-                for (const anim of animationsArray) {
-                    animationGroupToUse.addTargetedAnimation(anim, target);
+                for (let index = 0; index < animationsArray.length; index++) {
+                    const anim = animationsArray[index];
+                    animationGroupToUse.addTargetedAnimation(anim, animationTargets ? animationTargets[index] : target);
                     if (interpolationAnimations.indexOf(anim.uniqueId) !== -1) {
                         isInterpolation = true;
                     }
                 }
-
-                if (isInterpolation) {
-                    this._checkInterpolationDuplications(context, animationsArray, target);
-                }
+                interpolationAnimationsArray = animationsArray;
+                interpolationTarget = target;
             }
             // not accepting 0
             const speed = this.speed.getValue(context) || 1;
             const from = this.from.getValue(context) ?? 0;
-            // not accepting 0
-            const to = this.to.getValue(context) || animationGroupToUse.to;
+            // Read the raw end time before it is defaulted to the animation group's natural end, so that an
+            // explicitly provided NaN end time can still be detected by the animation/start validation below.
+            const rawTo = this.to.getValue(context);
+            const hasTo = this.to.isConnected() || context._hasConnectionValue(this.to);
+            const to = hasTo ? rawTo : animationGroupToUse.to;
+
+            // Input validation. Only applies to animation-group playback
+            // (animation/start); interpolation uses the `animation` input and has its own validation below.
+            // The operation activates its `err` flow when the speed is NaN, infinite, or <= 0, or
+            // when the end time is NaN. A NaN or infinite start time is caught by the finite check on `from`.
+            if (!animation) {
+                if (isNaN(rawTo)) {
+                    this._reportError(context, "Invalid animation end time");
+                    return false;
+                }
+                // Only validate a speed that was explicitly provided; an unconnected speed keeps the engine
+                // default of 1 (matching the historical Babylon behavior for animation/start without a speed).
+                if (this.speed.isConnected() || context._hasConnectionValue(this.speed)) {
+                    const providedSpeed = this.speed.getValue(context);
+                    if (!isFinite(providedSpeed) || providedSpeed <= 0) {
+                        this._reportError(context, "Invalid animation speed");
+                        return false;
+                    }
+                }
+            }
+
+            // The start value (interpolation start frame / animation start time) must always be finite. For
+            // animation/start this also satisfies the spec requirement that a NaN or infinite start time
+            // activates the err flow.
+            if (!isFinite(from)) {
+                this._reportError(context, "Invalid animation duration");
+                return false;
+            }
+            // For interpolation the end value is the animation duration and must be a finite, non-negative number.
+            // Animation-group playback (animation/start) instead allows an infinite end time — it means "play to
+            // the natural end / loop" (see the `loop` computation below) — and its NaN end time was already
+            // rejected above, so the end value is only range-checked here for the interpolation case.
+            if (animation && (!isFinite(to) || to < 0)) {
+                this._reportError(context, "Invalid animation duration");
+                return false;
+            }
+
+            // CSS cubic-bezier control points must be finite, and the X components must be in [0, 1].
+            if (animation) {
+                const animationsArray = Array.isArray(animation) ? animation : [animation];
+                for (const anim of animationsArray) {
+                    const easing = anim.getEasingFunction?.();
+                    if (easing && "x1" in easing) {
+                        const bezier = easing as unknown as { x1: number; y1: number; x2: number; y2: number };
+                        if (
+                            !Number.isFinite(bezier.x1) ||
+                            !Number.isFinite(bezier.y1) ||
+                            !Number.isFinite(bezier.x2) ||
+                            !Number.isFinite(bezier.y2) ||
+                            bezier.x1 < 0 ||
+                            bezier.x1 > 1 ||
+                            bezier.x2 < 0 ||
+                            bezier.x2 > 1
+                        ) {
+                            this._reportError(context, "Invalid bezier curve control points");
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // Stop any interpolation already running on the same target/property, but only after validation has
+            // passed. An invalid interpolation (bad duration or NaN control points) must report [err] without
+            // disturbing an interpolation that is already running on the same target.
+            if (isInterpolation && interpolationAnimationsArray) {
+                this._checkInterpolationDuplications(context, interpolationAnimationsArray, interpolationTarget, animationTargets);
+            }
+
             const loop = !isFinite(to) || this.loop.getValue(context);
             this.currentAnimationGroup.setValue(animationGroupToUse, context);
 
             const currentlyRunningAnimationGroups = context._getGlobalContextVariable("currentlyRunningAnimationGroups", []) as number[];
             // check if it already running
             if (currentlyRunningAnimationGroups.indexOf(animationGroupToUse.uniqueId) !== -1) {
-                animationGroupToUse.stop();
+                this._stopAnimationGroup(context, animationGroupToUse);
             }
             try {
-                animationGroupToUse.start(loop, speed, from, to);
-                animationGroupToUse.onAnimationGroupEndObservable.add(() => this._onAnimationGroupEnd(context));
-                animationGroupToUse.onAnimationEndObservable.add(() => this._eventsSignalOutputs["animationEnd"]._activateSignal(context));
-                animationGroupToUse.onAnimationLoopObservable.add(() => this._eventsSignalOutputs["animationLoop"]._activateSignal(context));
-                animationGroupToUse.onAnimationGroupLoopObservable.add(() => this._eventsSignalOutputs["animationGroupLoop"]._activateSignal(context));
+                if (this.config?.useVirtualTimeline) {
+                    animationGroupToUse.startWithVirtualTimeline(loop, speed, from, to);
+                } else {
+                    animationGroupToUse.start(loop, speed, from, to);
+                }
+                const observers: IFlowGraphAnimationObserverSet = {
+                    block: this,
+                    groupEnd: animationGroupToUse.onAnimationGroupEndObservable.add(() => this._onAnimationGroupEnd(context, animationGroupToUse)),
+                    animationEnd: animationGroupToUse.onAnimationEndObservable.add(() => this._eventsSignalOutputs["animationEnd"]._activateSignal(context)),
+                    animationLoop: animationGroupToUse.onAnimationLoopObservable.add(() => this._eventsSignalOutputs["animationLoop"]._activateSignal(context)),
+                    groupLoop: animationGroupToUse.onAnimationGroupLoopObservable.add(() => this._eventsSignalOutputs["animationGroupLoop"]._activateSignal(context)),
+                };
+                const observerSets = context._getGlobalContextVariable("animationGroupObserverSets", new Map<number, IFlowGraphAnimationObserverSet>());
+                observerSets.set(animationGroupToUse.uniqueId, observers);
+                context._setGlobalContextVariable("animationGroupObserverSets", observerSets);
                 currentlyRunningAnimationGroups.push(animationGroupToUse.uniqueId);
                 context._setGlobalContextVariable("currentlyRunningAnimationGroups", currentlyRunningAnimationGroups);
             } catch (e) {
                 this._reportError(context, e);
+                return false;
             }
+            return true;
         }
     }
 
@@ -171,8 +333,9 @@ export class FlowGraphPlayAnimationBlock extends FlowGraphAsyncExecutionBlock {
         this._startPendingTasks(context);
     }
 
-    private _onAnimationGroupEnd(context: FlowGraphContext) {
-        this._removeFromCurrentlyRunning(context, this.currentAnimationGroup.getValue(context));
+    private _onAnimationGroupEnd(context: FlowGraphContext, animationGroup: AnimationGroup) {
+        RemoveFlowGraphAnimationGroupObservers(context, animationGroup);
+        this._removeFromCurrentlyRunning(context, animationGroup);
         this._resetAfterCanceled(context);
         this.done._activateSignal(context);
     }
@@ -183,16 +346,23 @@ export class FlowGraphPlayAnimationBlock extends FlowGraphAsyncExecutionBlock {
      * If they do, we want to stop the already-running animation group.
      * @internal
      */
-    private _checkInterpolationDuplications(context: FlowGraphContext, animation: Animation[], target: any) {
+    private _checkInterpolationDuplications(context: FlowGraphContext, animation: Animation[], target: any, targets?: IAnimatable[]) {
         const currentlyRunningAnimationGroups = context._getGlobalContextVariable("currentlyRunningAnimationGroups", []) as number[];
-        for (const uniqueId of currentlyRunningAnimationGroups) {
+        for (let groupIndex = currentlyRunningAnimationGroups.length - 1; groupIndex >= 0; groupIndex--) {
+            const uniqueId = currentlyRunningAnimationGroups[groupIndex];
             const ag = context.assetsContext.animationGroups.find((ag) => ag.uniqueId === uniqueId);
             if (ag) {
+                let stopped = false;
                 for (const anim of ag.targetedAnimations) {
-                    for (const animToCheck of animation) {
-                        if (anim.animation.targetProperty === animToCheck.targetProperty && anim.target === target) {
+                    for (let index = 0; index < animation.length; index++) {
+                        if (anim.animation.targetProperty === animation[index].targetProperty && anim.target === (targets ? targets[index] : target)) {
                             this._stopAnimationGroup(context, ag);
+                            stopped = true;
+                            break;
                         }
+                    }
+                    if (stopped) {
+                        break;
                     }
                 }
             }
@@ -200,6 +370,8 @@ export class FlowGraphPlayAnimationBlock extends FlowGraphAsyncExecutionBlock {
     }
 
     private _stopAnimationGroup(context: FlowGraphContext, animationGroup: AnimationGroup) {
+        const owner = RemoveFlowGraphAnimationGroupObservers(context, animationGroup);
+        owner?._cleanupAfterExternalStop(context, animationGroup);
         // stop, while skipping the on AnimationEndObservable to avoid the "done" signal
         animationGroup.stop(true);
         // Only dispose animation groups that were internally created by this block
@@ -210,6 +382,12 @@ export class FlowGraphPlayAnimationBlock extends FlowGraphAsyncExecutionBlock {
             animationGroup.dispose();
         }
         this._removeFromCurrentlyRunning(context, animationGroup);
+    }
+
+    /** @internal */
+    public _cleanupAfterExternalStop(context: FlowGraphContext, animationGroup: AnimationGroup): void {
+        this._removeFromCurrentlyRunning(context, animationGroup);
+        this._resetAfterCanceled(context);
     }
 
     private _removeFromCurrentlyRunning(context: FlowGraphContext, animationGroup: AnimationGroup) {

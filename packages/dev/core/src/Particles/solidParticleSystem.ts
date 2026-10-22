@@ -1,10 +1,10 @@
 import { type Nullable, type IndicesArray, type FloatArray } from "../types";
-import { Vector3, Matrix, TmpVectors, Quaternion } from "../Maths/math.vector";
-import { Color4 } from "../Maths/math.color";
-import { VertexBuffer } from "../Buffers/buffer";
+import { Vector3, Matrix, TmpVectors, Quaternion } from "../Maths/math.vector.pure";
+import { Color4 } from "../Maths/math.color.pure";
+import { VertexBuffer } from "../Buffers/buffer.pure";
 import { VertexData } from "../Meshes/mesh.vertexData";
-import { Mesh } from "../Meshes/mesh";
-import { CreateDisc } from "../Meshes/Builders/discBuilder";
+import { Mesh } from "../Meshes/mesh.pure";
+import { CreateDisc } from "../Meshes/Builders/discBuilder.pure";
 import { EngineStore } from "../Engines/engineStore";
 import { type Scene, type IDisposable } from "../scene";
 import { type Observer } from "../Misc/observable";
@@ -14,8 +14,8 @@ import { BoundingInfo } from "../Culling/boundingInfo";
 import { Axis } from "../Maths/math.axis";
 import { SubMesh } from "../Meshes/subMesh";
 import { type Material } from "../Materials/material";
-import { StandardMaterial } from "../Materials/standardMaterial";
-import { MultiMaterial } from "../Materials/multiMaterial";
+import { StandardMaterial } from "../Materials/standardMaterial.pure";
+import { MultiMaterial } from "../Materials/multiMaterial.pure";
 import { type PickingInfo } from "../Collisions/pickingInfo";
 import { type PBRMaterial } from "../Materials/PBR/pbrMaterial";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
@@ -769,6 +769,9 @@ export class SolidParticleSystem implements IDisposable {
         const sp = new SolidParticle(idx, id, idxpos, idxind, model, shapeId, idxInShape, this, bInfo);
         const target = storage ? storage : this.particles;
         target.push(sp);
+        if (!storage) {
+            this._idxOfId[id] = idx;
+        }
         return sp;
     }
 
@@ -1651,7 +1654,10 @@ export class SolidParticleSystem implements IDisposable {
         const particles = this.particles;
         const idx = this._idxOfId[id];
         if (idx !== undefined) {
-            return particles[idx];
+            const indexed = particles[idx];
+            if (indexed && indexed.id == id) {
+                return indexed;
+            }
         }
         let i = 0;
         const nb = this.nbParticles;

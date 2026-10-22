@@ -2,10 +2,23 @@ import { type INodeContainer } from "shared-ui-components/nodeGraphSystem/interf
 import { type INodeData } from "shared-ui-components/nodeGraphSystem/interfaces/nodeData";
 import { type IPortData } from "shared-ui-components/nodeGraphSystem/interfaces/portData";
 import { ConnectionPointPortData } from "./connectionPointPortData";
-import * as styles from "./blockNodeData.module.scss";
 import { type FlowGraphBlock } from "core/FlowGraph/flowGraphBlock";
 import { type FlowGraphExecutionBlock } from "core/FlowGraph/flowGraphExecutionBlock";
 import { FlowGraphBlockDisplayName } from "./blockDisplayUtils";
+
+/**
+ * Converts a FlowGraph block GUID to the numeric id used by the graph canvas.
+ * @param id FlowGraph block GUID
+ * @returns stable numeric graph-node id
+ */
+export function GetFlowGraphBlockNodeId(id: string): number {
+    let hash = 0;
+    for (let index = 0; index < id.length; index++) {
+        hash = (hash << 5) - hash + id.charCodeAt(index);
+        hash |= 0;
+    }
+    return Math.abs(hash);
+}
 
 /**
  * Adapts a FlowGraphBlock to the INodeData interface used by the graph canvas.
@@ -126,7 +139,7 @@ export class BlockNodeData implements INodeData {
      * @param _img - the image element (unused)
      */
     public prepareHeaderIcon(iconDiv: HTMLDivElement, _img: HTMLImageElement) {
-        iconDiv.classList.add(styles.hidden);
+        iconDiv.style.display = "none";
     }
 
     /** Gets the invisible endpoints (not applicable) */
@@ -136,16 +149,6 @@ export class BlockNodeData implements INodeData {
 
     private _isExecutionBlock(): boolean {
         return !!(this.data as unknown as FlowGraphExecutionBlock).signalInputs;
-    }
-
-    private _hashString(str: string): number {
-        let hash = 0;
-        for (let i = 0; i < str.length; i++) {
-            const char = str.charCodeAt(i);
-            hash = (hash << 5) - hash + char;
-            hash |= 0; // Convert to 32bit integer
-        }
-        return Math.abs(hash);
     }
 
     /**
@@ -163,7 +166,7 @@ export class BlockNodeData implements INodeData {
         nodeContainer: INodeContainer
     ) {
         this.nodeContainer = nodeContainer;
-        this._numericId = this._hashString(data.uniqueId);
+        this._numericId = GetFlowGraphBlockNodeId(data.uniqueId);
 
         // Add signal inputs (execution flow)
         if ((data as unknown as FlowGraphExecutionBlock).signalInputs) {

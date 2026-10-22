@@ -66,6 +66,7 @@ import { type NodeMaterialTeleportInBlock } from "./Blocks/Teleport/teleportInBl
 import { Logger } from "core/Misc/logger";
 import { PrepareDefinesForCamera, PrepareDefinesForPrePass, AreLightsTexturesReady } from "../materialHelper.functions";
 import { ImageProcessingDefinesMixin } from "../imageProcessingConfiguration.defines";
+import { ImageProcessingConfiguration, RegisterImageProcessingConfiguration } from "../imageProcessingConfiguration.pure";
 import { ShaderLanguage } from "../shaderLanguage";
 import { AbstractEngine } from "../../Engines/abstractEngine.pure";
 import { type LoopBlock } from "./Blocks/loopBlock.pure";
@@ -104,6 +105,10 @@ export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMateria
 
     /** Prepass **/
     public PREPASS = false;
+    /** Prepass color */
+    public PREPASS_COLOR = false;
+    /** Prepass color index */
+    public PREPASS_COLOR_INDEX = -1;
     /** Prepass normal */
     public PREPASS_NORMAL = false;
     /** Prepass normal index */
@@ -128,6 +133,28 @@ export class NodeMaterialDefines extends ImageProcessingDefinesMixin(NodeMateria
     public PREPASS_SCREENSPACE_DEPTH = false;
     /** Clip-space depth index */
     public PREPASS_SCREENSPACE_DEPTH_INDEX = -1;
+    /** Reflectivity */
+    public PREPASS_REFLECTIVITY = false;
+    /** Reflectivity index */
+    public PREPASS_REFLECTIVITY_INDEX = -1;
+    /** Velocity */
+    public PREPASS_VELOCITY = false;
+    /** Velocity index */
+    public PREPASS_VELOCITY_INDEX = -1;
+    /** Velocity linear */
+    public PREPASS_VELOCITY_LINEAR = false;
+    /** Velocity linear index */
+    public PREPASS_VELOCITY_LINEAR_INDEX = -1;
+    /** Object ID */
+    public PREPASS_OBJECT_ID = false;
+    /** Object ID index */
+    public PREPASS_OBJECT_ID_INDEX = -1;
+    /** Whether object IDs use the RED texture format */
+    public PREPASS_OBJECT_ID_R8 = false;
+    /** Packed mesh-blending tag */
+    public PREPASS_MESH_BLEND_TAG = false;
+    /** Packed mesh-blending tag index */
+    public PREPASS_MESH_BLEND_TAG_INDEX = -1;
     /** Scene MRT count */
     public SCENE_MRT_COUNT = 0;
 
@@ -1184,6 +1211,49 @@ export class NodeMaterial extends NodeMaterialBase {
         textureType: number = Constants.TEXTURETYPE_UNSIGNED_BYTE,
         textureFormat = Constants.TEXTUREFORMAT_RGBA
     ): PostProcess {
+        // The post process effect is built from the shader code produced by the node graph. That code
+        // is only available once the build has completed. Some blocks (e.g. CurrentScreenBlock) load
+        // their shader sources asynchronously, so the build may still be running when this is called
+        // (for instance right after a synchronous NodeMaterial.Parse). Registering the still empty
+        // shaders would make the engine try to fetch them from a URL and fail with a 404, leaving the
+        // post process blank. Defer the effect creation until the build has completed.
+        if (!this._buildWasSuccessful) {
+            if (!postProcess) {
+                // Create the handle now with compilation blocked so callers can attach their observers;
+                // the actual effect is created once the build completes.
+                postProcess = new PostProcess(
+                    this.name + "PostProcess",
+                    "postprocess",
+                    null,
+                    null,
+                    options,
+                    camera!,
+                    samplingMode,
+                    engine,
+                    reusable,
+                    null,
+                    textureType,
+                    "postprocess",
+                    undefined,
+                    true,
+                    textureFormat,
+                    this.shaderLanguage
+                );
+                postProcess.nodeMaterialSource = this;
+            }
+
+            const deferredPostProcess = postProcess;
+            this.onBuildObservable.addOnce(() => {
+                this._createEffectForPostProcess(deferredPostProcess, camera, options, samplingMode, engine, reusable, textureType, textureFormat);
+            });
+
+            if (!this._buildIsInProgress) {
+                this.build();
+            }
+
+            return postProcess;
+        }
+
         let tempName = this.name + this._buildId;
 
         const defines = new NodeMaterialDefines();
@@ -1224,7 +1294,7 @@ export class NodeMaterial extends NodeMaterialBase {
                 { maxSimultaneousLights: this.maxSimultaneousLights },
                 undefined,
                 undefined,
-                tempName,
+                vertexCode ? tempName : "postprocess",
                 tempName
             );
         }
@@ -1246,7 +1316,11 @@ export class NodeMaterial extends NodeMaterialBase {
             const result = this._processDefines(defines);
 
             if (result) {
-                Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, this._vertexCompilationState._builtCompilationString);
+                // Recompute the vertex emission for the current build (the graph may have been rebuilt),
+                // and register with the material's shader language so WGSL post processes use the WGSL store.
+                const currentVertexCode = this._sharedData.checks.emitVertex ? this._vertexCompilationState._builtCompilationString : undefined;
+
+                Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, currentVertexCode, this.shaderLanguage);
 
                 TimingTools.SetImmediate(() =>
                     postProcess.updateEffect(
@@ -1256,7 +1330,7 @@ export class NodeMaterial extends NodeMaterialBase {
                         { maxSimultaneousLights: this.maxSimultaneousLights },
                         undefined,
                         undefined,
-                        tempName,
+                        currentVertexCode ? tempName : "postprocess",
                         tempName
                     )
                 );
@@ -1283,31 +1357,13 @@ export class NodeMaterial extends NodeMaterialBase {
         let tempName = this.name + this._buildId;
 
         const proceduralTexture = new ProceduralTexture(tempName, size, null, scene);
+        proceduralTexture.nodeMaterialSource = this;
 
         const defines = new NodeMaterialDefines();
-        const result = this._processDefines(defines);
-        Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, this._vertexCompilationState._builtCompilationString, this.shaderLanguage);
-
-        let effect = this.getScene().getEngine().createEffect(
-            {
-                vertexElement: tempName,
-                fragmentElement: tempName,
-            },
-            [VertexBuffer.PositionKind],
-            this._fragmentCompilationState.uniforms,
-            this._fragmentCompilationState.samplers,
-            defines.toString(),
-            result?.fallbacks,
-            undefined,
-            undefined,
-            undefined,
-            this.shaderLanguage
-        );
-
-        proceduralTexture.nodeMaterialSource = this;
-        proceduralTexture._setEffect(effect);
 
         let buildId = this._buildId;
+        let effect: Effect | undefined;
+
         const refreshEffect = () => {
             if (buildId !== this._buildId) {
                 delete Effect.ShadersStore[tempName + "VertexShader"];
@@ -1326,6 +1382,11 @@ export class NodeMaterial extends NodeMaterialBase {
                 Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, this._vertexCompilationState._builtCompilationString, this.shaderLanguage);
 
                 TimingTools.SetImmediate(() => {
+                    // The material may have been disposed before this deferred effect creation runs.
+                    if (!this._fragmentCompilationState) {
+                        return;
+                    }
+
                     effect = this.getScene().getEngine().createEffect(
                         {
                             vertexElement: tempName,
@@ -1336,14 +1397,19 @@ export class NodeMaterial extends NodeMaterialBase {
                         this._fragmentCompilationState.samplers,
                         defines.toString(),
                         result?.fallbacks,
-                        undefined
+                        undefined,
+                        undefined,
+                        undefined,
+                        this.shaderLanguage
                     );
 
                     proceduralTexture._setEffect(effect);
                 });
             }
 
-            this._checkInternals(effect);
+            if (effect) {
+                this._checkInternals(effect);
+            }
         };
 
         proceduralTexture.onBeforeGenerationObservable.add(() => {
@@ -1354,6 +1420,37 @@ export class NodeMaterial extends NodeMaterialBase {
         this.onBuildObservable.add(() => {
             refreshEffect();
         });
+
+        // The effect is built from the shader code produced by the node graph, which is only available
+        // once the build has completed. Some blocks (e.g. CurrentScreenBlock) load their shader sources
+        // asynchronously, so the build may still be running here (for instance right after a synchronous
+        // NodeMaterial.Parse). Creating the effect now would register empty shaders and make the engine
+        // fetch them from a URL, failing with a 404. Only create the effect once the build has
+        // succeeded; otherwise the onBuildObservable hook above creates it when the build completes.
+        if (this._buildWasSuccessful) {
+            const result = this._processDefines(defines);
+            Effect.RegisterShader(tempName, this._fragmentCompilationState._builtCompilationString, this._vertexCompilationState._builtCompilationString, this.shaderLanguage);
+
+            effect = this.getScene().getEngine().createEffect(
+                {
+                    vertexElement: tempName,
+                    fragmentElement: tempName,
+                },
+                [VertexBuffer.PositionKind],
+                this._fragmentCompilationState.uniforms,
+                this._fragmentCompilationState.samplers,
+                defines.toString(),
+                result?.fallbacks,
+                undefined,
+                undefined,
+                undefined,
+                this.shaderLanguage
+            );
+
+            proceduralTexture._setEffect(effect);
+        } else if (!this._buildIsInProgress) {
+            this.build();
+        }
 
         return proceduralTexture;
     }
@@ -1480,7 +1577,9 @@ export class NodeMaterial extends NodeMaterialBase {
     }
 
     /**
-     * Create the effect to be used as the custom effect for a particle system
+     * Create the effect to be used as the custom effect for a particle system.
+     * If the material has not been built successfully yet, the build is started when needed and the effect is only
+     * created once it completes, so the effect may not be set on the particle system when this method returns.
      * @param particleSystem Particle system to create the effect for
      * @param onCompiled defines a function to call when the effect creation is successful
      * @param onError defines a function to call when the effect creation has failed
@@ -1488,6 +1587,24 @@ export class NodeMaterial extends NodeMaterialBase {
     public createEffectForParticles(particleSystem: IParticleSystem, onCompiled?: (effect: Effect) => void, onError?: (effect: Effect, errors: string) => void) {
         if (this.mode !== NodeMaterialModes.Particle) {
             Logger.Log("Incompatible material mode");
+            return;
+        }
+
+        // ParticleTextureBlock loads shader includes asynchronously. Wait for the build to produce
+        // shader code instead of registering an empty fragment shader that falls back to a URL.
+        if (!this._buildWasSuccessful) {
+            const buildObserver = this.onBuildObservable.addOnce(() => {
+                this.onBuildErrorObservable.remove(errorObserver);
+                this.createEffectForParticles(particleSystem, onCompiled, onError);
+            });
+            const errorObserver = this.onBuildErrorObservable.addOnce(() => {
+                this.onBuildObservable.remove(buildObserver);
+            });
+
+            if (!this._buildIsInProgress) {
+                this.build();
+            }
+
             return;
         }
 
@@ -1802,6 +1919,8 @@ export class NodeMaterial extends NodeMaterialBase {
 
         // Matrices
         this.bindOnlyWorldMatrix(world);
+
+        MaterialHelperGeometryRendering.Bind(scene.getEngine().currentRenderPassId, effect, mesh, world, this);
 
         const mustRebind = this._mustRebind(scene, effect, subMesh, mesh.visibility);
         const sharedData = this._sharedData;
@@ -2340,6 +2459,20 @@ export class NodeMaterial extends NodeMaterialBase {
         }
     }
 
+    private static _DefaultImageProcessingConfigurationSerialized?: string;
+
+    /**
+     * Determines whether a parsed image processing configuration only holds default values.
+     * @param configuration the configuration to test
+     * @returns true if the configuration matches a freshly created default configuration
+     */
+    private static _IsDefaultImageProcessingConfiguration(configuration: ImageProcessingConfiguration): boolean {
+        if (!NodeMaterial._DefaultImageProcessingConfigurationSerialized) {
+            NodeMaterial._DefaultImageProcessingConfigurationSerialized = JSON.stringify(new ImageProcessingConfiguration().serialize());
+        }
+        return JSON.stringify(configuration.serialize()) === NodeMaterial._DefaultImageProcessingConfigurationSerialized;
+    }
+
     /**
      * Clear the current graph and load a new one from a serialization object
      * @param source defines the JSON representation of the material
@@ -2364,7 +2497,14 @@ export class NodeMaterial extends NodeMaterialBase {
         if (hasSerializedImageProcessingConfiguration) {
             this._imageProcessingConfiguration = previousImageProcessingConfiguration;
             this._imageProcessingObserver = previousImageProcessingObserver;
-            this._attachImageProcessingConfiguration(parsedImageProcessingConfiguration);
+            // A serialized configuration that only holds default values (the common case for Node Material
+            // snippets that never customized image processing) must not detach the material from the scene
+            // configuration. A detached private configuration is never updated by full-screen post-processes
+            // (e.g. the HDR DefaultRenderingPipeline sets applyByPostProcess on the scene configuration only),
+            // so image processing would end up applied both in the material shader and in the post-process.
+            // Only honor a genuinely customized configuration; otherwise fall back to the scene configuration.
+            const useParsedConfiguration = parsedImageProcessingConfiguration && !NodeMaterial._IsDefaultImageProcessingConfiguration(parsedImageProcessingConfiguration);
+            this._attachImageProcessingConfiguration(useParsedConfiguration ? parsedImageProcessingConfiguration : null);
         }
 
         this.id = id;
@@ -2729,6 +2869,9 @@ export function RegisterNodeMaterial(): void {
         return;
     }
     _Registered = true;
+
+    // NodeMaterial serializes its image processing configuration, so the parser must be registered for clone/parse to work.
+    RegisterImageProcessingConfiguration();
 
     NodeMaterial._BlockIsTextureBlock = NodeMaterialBlockIsTextureBlock;
     NodeMaterial.Parse = NodeMaterialParse;

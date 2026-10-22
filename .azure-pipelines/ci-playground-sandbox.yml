@@ -46,14 +46,15 @@ jobs:
             fetchTags: false
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             inputs:
-                version: "22.x"
+                version: "24.x"
 
           - task: Npm@1
-            displayName: "npm install"
+            displayName: "npm ci"
             inputs:
-                command: install
+                command: custom
+                customCommand: "ci"
 
           - template: templates/check-snapshot-exists.yml
             parameters:
@@ -146,14 +147,15 @@ jobs:
             fetchTags: false
 
           - task: UseNode@1
-            displayName: "Use Node 22.x"
+            displayName: "Use Node 24.x"
             inputs:
-                version: "22.x"
+                version: "24.x"
 
           - task: Npm@1
-            displayName: "npm install"
+            displayName: "npm ci"
             inputs:
-                command: install
+                command: custom
+                customCommand: "ci"
 
           - template: templates/check-snapshot-exists.yml
             parameters:

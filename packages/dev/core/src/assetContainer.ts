@@ -1,10 +1,10 @@
 import { type Scene } from "./scene";
-import { Mesh } from "./Meshes/mesh";
-import { TransformNode } from "./Meshes/transformNode";
+import { Mesh } from "./Meshes/mesh.pure";
+import { TransformNode } from "./Meshes/transformNode.pure";
 import { type Skeleton } from "./Bones/skeleton";
 import { type AnimationGroup } from "./Animations/animationGroup";
 import { type Animatable } from "./Animations/animatable.core";
-import { AbstractMesh } from "./Meshes/abstractMesh";
+import { AbstractMesh } from "./Meshes/abstractMesh.pure";
 import { type MultiMaterial } from "./Materials/multiMaterial";
 import { type Material } from "./Materials/material";
 import { Logger } from "./Misc/logger";
@@ -13,10 +13,10 @@ import { type Nullable } from "./types";
 import { type Node } from "./node";
 import { type Observer } from "./Misc/observable";
 import { type AbstractEngine } from "./Engines/abstractEngine";
-import { InstancedMesh } from "./Meshes/instancedMesh";
+import { InstancedMesh } from "./Meshes/instancedMesh.pure";
 import { Light } from "./Lights/light";
-import { Camera } from "./Cameras/camera";
-import { Tools } from "./Misc/tools";
+import { Camera } from "./Cameras/camera.pure";
+import { Tools } from "./Misc/tools.pure";
 import { type IParticleSystem } from "./Particles/IParticleSystem";
 import { type IAssetContainer } from "./IAssetContainer";
 import { type Animation } from "./Animations/animation";
@@ -253,6 +253,7 @@ export class InstantiatedEntries {
 export class AssetContainer extends AbstractAssetContainer {
     private _wasAddedToScene = false;
     private _onContextRestoredObserver: Nullable<Observer<AbstractEngine>>;
+    private _onSceneDisposedObserver: Nullable<Observer<Scene>>;
 
     /**
      * The scene the AssetContainer belongs to.
@@ -272,7 +273,7 @@ export class AssetContainer extends AbstractAssetContainer {
         this.scene = scene;
         this["proceduralTextures"] = [];
 
-        scene.onDisposeObservable.add(() => {
+        this._onSceneDisposedObserver = scene.onDisposeObservable.add(() => {
             if (!this._wasAddedToScene) {
                 this.dispose();
             }
@@ -1093,6 +1094,11 @@ export class AssetContainer extends AbstractAssetContainer {
         if (this._onContextRestoredObserver) {
             this.scene.getEngine().onContextRestoredObservable.remove(this._onContextRestoredObserver);
             this._onContextRestoredObserver = null;
+        }
+
+        if (this._onSceneDisposedObserver) {
+            this.scene.onDisposeObservable.remove(this._onSceneDisposedObserver);
+            this._onSceneDisposedObserver = null;
         }
     }
 

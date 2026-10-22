@@ -19,6 +19,19 @@ fn computeLighting(viewDirectionW: vec3f, vNormal: vec3f, lightData: vec4f, diff
 	{
 		var direction: vec3f = lightData.xyz - fragmentInputs.vPositionW;
 
+#if defined(SKIP_OUT_OF_RANGE_LIGHTING) && !defined(NDOTL)
+		// Opt-in (StandardMaterial.skipOutOfRangeLighting): outside the light's range both color terms are zero, so
+		// skip them. Squared distances keep the sqrt and divide off the skipped path. NDOTL callers consume the
+		// unattenuated N dot L and keep the full path.
+		if (dot(direction, direction) >= range * range) {
+			result.diffuse = vec3f(0.);
+#ifdef SPECULARTERM
+			result.specular = vec3f(0.);
+#endif
+			return result;
+		}
+#endif
+
 		attenuation = max(0., 1.0 - length(direction) / range);
 		lightVectorW = normalize(direction);
 	}
@@ -75,6 +88,17 @@ fn computeBasicSpotLighting(viewDirectionW: vec3f, lightVectorW: vec3f, vNormal:
 
 fn computeIESSpotLighting(viewDirectionW: vec3f, vNormal: vec3f, lightData: vec4f, lightDirection: vec4f, diffuseColor: vec3f, specularColor: vec3f, range: f32, glossiness: f32, iesLightTexture: texture_2d<f32>, iesLightTextureSampler: sampler) -> lightingInfo {
 	var direction: vec3f = lightData.xyz - fragmentInputs.vPositionW;
+#if defined(SKIP_OUT_OF_RANGE_LIGHTING) && !defined(NDOTL)
+	// Opt-in (StandardMaterial.skipOutOfRangeLighting): see computeLighting.
+	if (dot(direction, direction) >= range * range) {
+		var result: lightingInfo;
+		result.diffuse = vec3f(0.);
+#ifdef SPECULARTERM
+		result.specular = vec3f(0.);
+#endif
+		return result;
+	}
+#endif
 	var lightVectorW: vec3f = normalize(direction);
 	var attenuation: f32 = max(0., 1.0 - length(direction) / range);
 
@@ -103,6 +127,17 @@ fn computeIESSpotLighting(viewDirectionW: vec3f, vNormal: vec3f, lightData: vec4
 
 fn computeSpotLighting(viewDirectionW: vec3f, vNormal: vec3f , lightData: vec4f, lightDirection: vec4f, diffuseColor: vec3f, specularColor: vec3f, range: f32, glossiness: f32) -> lightingInfo {
 	var direction: vec3f = lightData.xyz - fragmentInputs.vPositionW;
+#if defined(SKIP_OUT_OF_RANGE_LIGHTING) && !defined(NDOTL)
+	// Opt-in (StandardMaterial.skipOutOfRangeLighting): see computeLighting.
+	if (dot(direction, direction) >= range * range) {
+		var result: lightingInfo;
+		result.diffuse = vec3f(0.);
+#ifdef SPECULARTERM
+		result.specular = vec3f(0.);
+#endif
+		return result;
+	}
+#endif
 	var lightVectorW: vec3f = normalize(direction);
 	var attenuation: f32 = max(0., 1.0 - length(direction) / range);
 
@@ -196,52 +231,5 @@ fn computeAreaLightingWithTexture(ltc1: texture_2d<f32>, ltc1Sampler:sampler, lt
 
 #if defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0
 #include<clusteredLightingFunctions>
-
-fn computeClusteredLighting(
-	lightDataTexture: texture_2d<f32>,
-	tileMaskBuffer: ptr<storage, array<u32>>,
-	viewDirectionW: vec3f,
-	vNormal: vec3f,
-	lightData: vec4f,
-	sliceRange: vec2u,
-	glossiness: f32
-) -> lightingInfo {
-	var result: lightingInfo;
-	let tilePosition = vec2u(fragmentInputs.position.xy * lightData.xy);
-	let maskResolution = vec2u(lightData.zw);
-	var tileIndex = (tilePosition.x * maskResolution.x + tilePosition.y) * maskResolution.y;
-
-	let batchRange = sliceRange / CLUSTLIGHT_BATCH;
-	var batchOffset = batchRange.x * CLUSTLIGHT_BATCH;
-	tileIndex += batchRange.x;
-
-	for (var i = batchRange.x; i <= batchRange.y; i += 1) {
-		var mask = tileMaskBuffer[tileIndex];
-		tileIndex += 1;
-		// Mask out the bits outside the range
-		let maskOffset = max(sliceRange.x, batchOffset) - batchOffset; // Be careful with unsigned values
-		let maskWidth = min(sliceRange.y - batchOffset + 1, CLUSTLIGHT_BATCH);
-		mask = extractBits(mask, maskOffset, maskWidth);
-
-		while mask != 0 {
-			let trailing = firstTrailingBit(mask);
-			mask ^= 1u << trailing;
-			let light = getClusteredLight(lightDataTexture, batchOffset + maskOffset + trailing);
-
-			var info: lightingInfo;
-			if light.vLightDirection.w < 0.0 {
-				// Assume an angle greater than 180º is a point light
-				info = computeLighting(viewDirectionW, vNormal, light.vLightData, light.vLightDiffuse.rgb, light.vLightSpecular.rgb, light.vLightDiffuse.a, glossiness);
-			} else {
-				info = computeSpotLighting(viewDirectionW, vNormal, light.vLightData, light.vLightDirection, light.vLightDiffuse.rgb, light.vLightSpecular.rgb, light.vLightDiffuse.a, glossiness);
-			}
-			result.diffuse += info.diffuse;
-			#ifdef SPECULARTERM
-				result.specular += info.specular;
-			#endif
-		}
-		batchOffset += CLUSTLIGHT_BATCH;
-	}
-	return result;
-}
+#include<clusteredLightingCompute>[0..maxSimultaneousLights]
 #endif

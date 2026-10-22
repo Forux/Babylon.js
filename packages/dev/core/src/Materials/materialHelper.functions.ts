@@ -514,6 +514,74 @@ export function BindLight(light: Light, lightIndex: number, scene: Scene, effect
 }
 
 /**
+ * Uniform buffers the vertex stage binds in addition to the per-light ones: Scene, Mesh, Material and
+ * LeftOver. Used to work out how many lights still fit within the device's per-stage uniform buffer limit.
+ *
+ * LeftOver is the buffer WebGPU's shader processor synthesises for uniforms declared outside of a uniform
+ * block; it is given both vertex and fragment visibility as soon as any such uniform exists in either stage,
+ * which is the case for virtually every material (per-light shadow matrices, logarithmicDepthConstant,
+ * vClipPlane and so on).
+ * It is counted unconditionally: reserving one buffer too many merely costs a light in the rare shader that
+ * has no leftover uniforms, whereas reserving one too few brings back the black screen this guards against.
+ */
+const _NonLightVertexUniformBufferCount = 4;
+
+/** Light counts already warned about, per engine, so the warning is emitted once. */
+const _LightBudgetWarnedEngines = new WeakMap<AbstractEngine, Set<number>>();
+
+/**
+ * Returns the number of simultaneous lights the engine can actually render, which may be lower than the
+ * requested maximum.
+ *
+ * Engines that declare one uniform buffer per light in the vertex shader (WebGPU, through
+ * lightVxUboDeclaration) are bounded by maxUniformBuffersPerShaderStage: past that limit every pipeline
+ * creation is rejected by the WebGPU validator and nothing renders at all, with only a CreateBindGroupLayout
+ * validation error to go on. maxUniformBuffersPerShaderStage is 12 both as the WebGPU spec default and as
+ * the maximum a D3D12 adapter reports, so it cannot be raised through requiredLimits either.
+ * @param scene The scene that will be rendered
+ * @param maxSimultaneousLights The requested maximum number of simultaneous lights
+ * @returns The number of simultaneous lights supported, clamped to the engine's capabilities
+ */
+export function GetSupportedSimultaneousLights(scene: Scene, maxSimultaneousLights: number): number {
+    const maxUniformBuffersPerShaderStage = scene.getEngine().getCaps().maxUniformBuffersPerShaderStage;
+
+    // Engines that do not report the limit (WebGL, native) do not enforce it: leave the count untouched.
+    // Tested against null rather than for truthiness so that a limit of 0, however unlikely, still clamps.
+    if (maxUniformBuffersPerShaderStage == null) {
+        return maxSimultaneousLights;
+    }
+
+    // Keep at least one light: a scene lit by a single light is far more useful than an unlit one, and it
+    // matches what the device can do even with an unusually low reported limit.
+    const supported = Math.max(maxUniformBuffersPerShaderStage - _NonLightVertexUniformBufferCount, 1);
+
+    return Math.min(maxSimultaneousLights, supported);
+}
+
+function WarnAboutClampedLights(engine: AbstractEngine, requested: number, supported: number, lightsInUse: number): void {
+    let warned = _LightBudgetWarnedEngines.get(engine);
+    if (!warned) {
+        warned = new Set<number>();
+        _LightBudgetWarnedEngines.set(engine, warned);
+    }
+    if (warned.has(lightsInUse)) {
+        return;
+    }
+    warned.add(lightsInUse);
+
+    // Report the lights actually affecting the mesh, not maxSimultaneousLights: the per-light uniform buffers
+    // are declared per light in use, so a very high cap on a mesh with fewer lights would overstate the cost.
+    Logger.Warn(
+        `maxSimultaneousLights is ${requested} but this engine supports at most ${supported} simultaneous lights. ` +
+            `Each light declares its own uniform buffer in the vertex shader, so the ${lightsInUse} lights affecting this mesh plus ` +
+            `the scene, mesh, material and leftover buffers would need ${lightsInUse + _NonLightVertexUniformBufferCount} uniform buffers, over ` +
+            `the device limit of ${engine.getCaps().maxUniformBuffersPerShaderStage} per shader stage. The light count has been clamped ` +
+            `to ${supported}, so the extra lights will not contribute to the render. Set maxSimultaneousLights to ${supported} or less ` +
+            `to silence this warning.`
+    );
+}
+
+/**
  * Binds the lights information from the scene to the effect for the given mesh.
  * @param scene The scene the lights belongs to
  * @param mesh The mesh we are binding the information to render
@@ -711,6 +779,11 @@ export function PrepareDefinesForLights(scene: Scene, mesh: AbstractMesh, define
         return defines._needNormals;
     }
 
+    // Some engines cannot render as many lights as requested (see GetSupportedSimultaneousLights). Clamp the
+    // count so the scene renders with fewer lights, rather than failing pipeline creation and rendering nothing.
+    const requestedSimultaneousLights = maxSimultaneousLights;
+    maxSimultaneousLights = GetSupportedSimultaneousLights(scene, maxSimultaneousLights);
+
     let lightIndex = 0;
     const state = {
         needNormals: defines._needNormals, // prevents overriding previous reflection or other needs for normals
@@ -721,6 +794,12 @@ export function PrepareDefinesForLights(scene: Scene, mesh: AbstractMesh, define
     };
 
     if (scene.lightsEnabled && !disableLighting) {
+        // Only worth telling the user about the clamp when lights are actually being dropped because of it:
+        // the per-light uniform buffers are declared per light in use, not per maxSimultaneousLights.
+        if (mesh.lightSources.length > maxSimultaneousLights && maxSimultaneousLights < requestedSimultaneousLights) {
+            WarnAboutClampedLights(scene.getEngine(), requestedSimultaneousLights, maxSimultaneousLights, Math.min(mesh.lightSources.length, requestedSimultaneousLights));
+        }
+
         for (const light of mesh.lightSources) {
             PrepareDefinesForLight(scene, mesh, light, lightIndex, defines, specularSupported, state);
 
@@ -1076,6 +1155,19 @@ export function PrepareDefinesForFrameBoundValues(
     }
 }
 
+// Sizing the bone-uniform budget reserves room for the rest of the vertex stage (base uniforms +
+// plugins + clip planes), mirroring GetGaussianSplattingMaxPartCount's reserve. Multiview duplicates
+// the per-eye view/projection, so it reserves more.
+const _BoneUniformBaseReserve = 40;
+const _BoneUniformMultiviewReserve = 64;
+// PrepareDefinesForBones is on the defines-evaluation hot path, so the budget diagnostic only
+// re-evaluates when its inputs change for a skeleton: the WeakMap stores the last-seen signature
+// (bone count + multiview bit) and the steady-state cost is one lookup plus an integer compare.
+const _BoneUniformBudgetCheckedSignature = new WeakMap<object, number>();
+// The diagnostic logs once PER SKELETON: its message varies by skeleton/bone-count/caps/multiview,
+// so Logger's per-message limit would not dedupe it. Weak collections let disposed skeletons be GC'd.
+const _BoneUniformBudgetWarnedSkeletons = new WeakSet<object>();
+
 /**
  * Prepares the defines for bones
  * @param mesh The mesh containing the geometry data we will draw
@@ -1093,10 +1185,45 @@ export function PrepareDefinesForBones(mesh: AbstractMesh, defines: any) {
             defines["BonesPerMesh"] = mesh.skeleton.bones.length + 1;
             defines["BONETEXTURE"] = materialSupportsBoneTexture ? false : undefined;
 
-            const prePassRenderer = mesh.getScene().prePassRenderer;
+            const scene = mesh.getScene();
+            const prePassRenderer = scene.prePassRenderer;
             if (prePassRenderer && prePassRenderer.enabled) {
                 const nonExcluded = prePassRenderer.excludedSkinnedMesh.indexOf(mesh) === -1;
                 defines["BONES_VELOCITY_ENABLED"] = nonExcluded;
+            }
+
+            // Bones stored as vertex uniforms cost one mat4 (4 vectors) each, drawn from the same
+            // maxVertexUniformVectors budget as the rest of the vertex stage. Some drivers fail SILENTLY
+            // when a program exceeds that budget — the skinned mesh just never renders, with no error or
+            // warning (see Babylon's "A Mysterious Case of Skinned Mesh Disappearances"). Multiview is the
+            // common trigger: it duplicates per-eye matrices and adds driver overhead, shrinking the
+            // practical budget below what the device reports.
+            //
+            // Hot-path note: everything below the signature gate runs only when the inputs change for
+            // this skeleton (bone count or MULTIVIEW — already set on the defines by
+            // PrepareDefinesForFrameBoundValues, which materials run before the attributes/bones
+            // prepare). Steady-state cost: one WeakMap lookup and an integer compare.
+            const isMultiview = defines["MULTIVIEW"] === true;
+            const signature = defines["BonesPerMesh"] * 2 + (isMultiview ? 1 : 0);
+            if (_BoneUniformBudgetCheckedSignature.get(mesh.skeleton) !== signature) {
+                _BoneUniformBudgetCheckedSignature.set(mesh.skeleton, signature);
+                const maxVertexUniformVectors = scene.getEngine().getCaps().maxVertexUniformVectors;
+                if (maxVertexUniformVectors && !_BoneUniformBudgetWarnedSkeletons.has(mesh.skeleton)) {
+                    const boneUniformVectors = defines["BonesPerMesh"] * 4;
+                    const reservedVertexUniforms = isMultiview ? _BoneUniformMultiviewReserve : _BoneUniformBaseReserve;
+                    const available = Math.max(maxVertexUniformVectors - reservedVertexUniforms, 0);
+                    // Overflow the budget outright, or — under multiview, where the practical budget is
+                    // smaller than reported — merely dominate it (bones alone are a third or more of nominal).
+                    if (boneUniformVectors > available || (isMultiview && boneUniformVectors * 3 > maxVertexUniformVectors)) {
+                        _BoneUniformBudgetWarnedSkeletons.add(mesh.skeleton);
+                        Logger.Warn(
+                            `Skeleton "${mesh.skeleton.name}": ${mesh.skeleton.bones.length} bones stored as vertex uniforms use ` +
+                                `${boneUniformVectors} of ~${available} usable uniform vectors${isMultiview ? " (multiview)" : ""} on a ` +
+                                `device reporting ${maxVertexUniformVectors}. This can exceed the GPU vertex-uniform limit and make the ` +
+                                `mesh silently fail to render. Set skeleton.useTextureToStoreBoneMatrices = true to store bone matrices in a texture.`
+                        );
+                    }
+                }
             }
         }
     } else {

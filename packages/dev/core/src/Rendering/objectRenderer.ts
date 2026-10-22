@@ -12,6 +12,8 @@ import {
     type BoundingBoxRenderer,
     type AbstractEngine,
     type ClusteredLightContainer,
+    type Mesh,
+    type ISpriteManager,
 } from "core/index";
 import { UniformBuffer } from "../Materials/uniformBuffer";
 import { Observable } from "../Misc/observable";
@@ -103,6 +105,13 @@ export class ObjectRenderer {
      * Note that the particle systems are rendered only if renderParticles is set to true.
      */
     public particleSystemList: Nullable<Array<IParticleSystem>> = null;
+
+    /**
+     * Define the list of sprite managers to render. If not provided, will render all the sprite managers of the scene.
+     * An empty array will render no sprite managers.
+     * Note that the sprite managers are rendered only if renderSprites is set to true.
+     */
+    public spriteManagerList: Nullable<Array<ISpriteManager>> = null;
 
     /**
      * Use this function to overload the renderList array at rendering time.
@@ -676,7 +685,8 @@ export class ObjectRenderer {
             if (!this.dontSetTransformationMatrix) {
                 this._scene.setTransformMatrix(camera.getViewMatrix(), camera.getProjectionMatrix(true));
             }
-            this._scene.activeCamera = camera;
+            // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged for this internal render pass.
+            this._scene._activeCamera = camera;
             this._engine.setViewport(camera.rigParent ? camera.rigParent.viewport : camera.viewport, viewportWidth, viewportHeight);
         }
 
@@ -701,7 +711,8 @@ export class ObjectRenderer {
             scene.imageProcessingConfiguration._applyByPostProcess = this._currentApplyByPostProcessSetting;
         }
 
-        scene.activeCamera = this._currentSceneCamera;
+        // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged for this internal render pass.
+        scene._activeCamera = this._currentSceneCamera;
         if (this._currentSceneCamera) {
             if (this.activeCamera && this.activeCamera !== scene.activeCamera) {
                 scene.setTransformMatrix(this._currentSceneCamera.getViewMatrix(), this._currentSceneCamera.getProjectionMatrix(true));
@@ -750,7 +761,8 @@ export class ObjectRenderer {
                 this.renderOpaqueMeshes,
                 this.renderAlphaTestMeshes,
                 this.renderTransparentMeshes,
-                this.customRenderTransparentSubMeshes
+                this.customRenderTransparentSubMeshes,
+                this.spriteManagerList
             );
             this.onAfterRenderingManagerRenderObservable.notifyObservers(passIndex);
 
@@ -823,6 +835,46 @@ export class ObjectRenderer {
                     returnValue = false;
                     continue;
                 }
+
+                let edgesRenderer = mesh._edgesRenderer;
+                let useInstances = mesh.hasThinInstances;
+                if (mesh.isAnInstance) {
+                    const sourceMesh = (mesh as InstancedMesh).sourceMesh;
+                    if (sourceMesh.edgesShareWithInstances && sourceMesh._edgesRenderer?.isEnabled) {
+                        edgesRenderer = sourceMesh._edgesRenderer;
+                        useInstances = true;
+                    }
+                } else if (mesh.hasInstances && (mesh as Mesh).edgesShareWithInstances) {
+                    useInstances = true;
+                }
+                if (!this.customRenderFunction && this.renderOpaqueMeshes && edgesRenderer?.isEnabled) {
+                    if (!edgesRenderer.isReady(useInstances)) {
+                        returnValue = false;
+                    }
+                }
+            }
+
+            if (this.renderParticles && scene.particlesEnabled) {
+                const particleSystems = this.particleSystemList || scene.particleSystems;
+                for (const particleSystem of particleSystems) {
+                    if (!particleSystem.isReady()) {
+                        returnValue = false;
+                    }
+                }
+            }
+
+            if (this.renderSprites && scene.spritesEnabled) {
+                const spriteManagers = this.spriteManagerList || scene.spriteManagers;
+                if (spriteManagers) {
+                    for (const spriteManager of spriteManagers) {
+                        if (scene.activeCamera && (spriteManager.layerMask & scene.activeCamera.layerMask) === 0) {
+                            continue;
+                        }
+                        if (spriteManager.isReady && !spriteManager.isReady()) {
+                            returnValue = false;
+                        }
+                    }
+                }
             }
 
             this.onAfterRenderObservable.notifyObservers(passIndex);
@@ -830,13 +882,6 @@ export class ObjectRenderer {
             if (numPasses > 1) {
                 scene.incrementRenderId();
                 scene.resetCachedMaterial();
-            }
-        }
-
-        const particleSystems = this.particleSystemList || scene.particleSystems;
-        for (const particleSystem of particleSystems) {
-            if (!particleSystem.isReady()) {
-                returnValue = false;
             }
         }
 

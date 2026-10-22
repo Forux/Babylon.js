@@ -1,8 +1,8 @@
 import { Logger } from "../Misc/logger";
 import { type Scene } from "../scene";
-import { Vector3, Vector2 } from "../Maths/math.vector";
-import { VertexBuffer } from "../Buffers/buffer";
-import { Mesh } from "../Meshes/mesh";
+import { Vector3, Vector2 } from "../Maths/math.vector.pure";
+import { VertexBuffer } from "../Buffers/buffer.pure";
+import { Mesh } from "../Meshes/mesh.pure";
 import { VertexData } from "../Meshes/mesh.vertexData";
 import { type Nullable } from "../types";
 import { Path2 } from "../Maths/math.path";
@@ -338,7 +338,7 @@ export class PolygonMeshBuilder {
 
             const vcNorm = vc.normalizeToNew();
             let vpNorm = vp.normalizeToNew();
-            let vnNorm: Vector3;
+            let vnNorm = vn.normalizeToNew();
 
             const dotp = Vector3.Dot(vpNorm, vcNorm);
             if (dotp > smoothingThreshold) {
@@ -352,7 +352,7 @@ export class PolygonMeshBuilder {
                 vpNorm = vcNorm;
             }
 
-            const dotn = Vector3.Dot(vn, vc);
+            const dotn = Vector3.Dot(vnNorm, vcNorm);
             if (dotn > smoothingThreshold) {
                 if (dotn < Epsilon - 1) {
                     // back to back

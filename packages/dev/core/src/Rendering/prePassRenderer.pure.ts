@@ -17,6 +17,7 @@ import { type PrePassEffectConfiguration } from "./prePassEffectConfiguration";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { GeometryBufferRenderer } from "../Rendering/geometryBufferRenderer.pure";
 import { RegisterPrePassRendererSceneComponent } from "./prePassRendererSceneComponent.pure";
+import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
 
 /**
  * Renders a pre pass of the scene
@@ -336,6 +337,7 @@ export class PrePassRenderer {
         }
 
         RegisterPrePassRendererSceneComponent(PrePassRenderer);
+        RegisterGeometryBufferRendererSceneComponent(GeometryBufferRenderer);
         PrePassRenderer._SceneComponentInitialization(this._scene);
         this.defaultRT = this._createRenderTarget("sceneprePassRT", null);
         this._currentTarget = this.defaultRT;
@@ -713,6 +715,7 @@ export class PrePassRenderer {
 
     private _disable() {
         this._setEnabled(false);
+        this._scene._setPreviousWorldMatricesRequired(this, false);
 
         for (let i = 0; i < this.renderTargets.length; i++) {
             this._setRenderTargetEnabled(this.renderTargets[i], false);
@@ -863,9 +866,6 @@ export class PrePassRenderer {
      * @param types
      */
     private _enableTextures(types: number[]) {
-        // For velocity : enable storage of previous matrices for instances
-        this._scene.needsPreviousWorldMatrices = false;
-
         for (let i = 0; i < types.length; i++) {
             const type = types[i];
 
@@ -880,7 +880,7 @@ export class PrePassRenderer {
             }
 
             if (type === Constants.PREPASS_VELOCITY_TEXTURE_TYPE || type === Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE) {
-                this._scene.needsPreviousWorldMatrices = true;
+                this._scene._setPreviousWorldMatricesRequired(this, true);
             }
         }
     }
@@ -979,6 +979,7 @@ export class PrePassRenderer {
      * Disposes the prepass renderer.
      */
     public dispose() {
+        this._scene._setPreviousWorldMatricesRequired(this, false);
         for (let i = this.renderTargets.length - 1; i >= 0; i--) {
             this.renderTargets[i].dispose();
         }

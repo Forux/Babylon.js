@@ -1,12 +1,13 @@
-import { Vector3, Matrix, Quaternion, TmpVectors } from "../Maths/math.vector";
+import { Vector3, Matrix, Quaternion, TmpVectors } from "../Maths/math.vector.pure";
 import { type Scene } from "../scene";
-import { Camera } from "../Cameras/camera";
-import { FreeCamera } from "../Cameras/freeCamera";
-import { TargetCamera } from "../Cameras/targetCamera";
+import { Camera } from "../Cameras/camera.pure";
+import { FreeCamera } from "../Cameras/freeCamera.pure";
+import { TargetCamera } from "../Cameras/targetCamera.pure";
 import { type WebXRSessionManager } from "./webXRSessionManager";
 import { Viewport } from "../Maths/math.viewport";
-import { Observable } from "../Misc/observable";
+import { Observable, type Observer } from "../Misc/observable";
 import { WebXRTrackingState } from "./webXRTypes";
+import { type Nullable } from "../types";
 
 /**
  * WebXR Camera which holds the views for the xrSession
@@ -16,6 +17,8 @@ export class WebXRCamera extends FreeCamera {
     private static _ScaleReadOnly = Vector3.One();
 
     private _firstFrame = false;
+    private _xrSessionInitObserver: Nullable<Observer<XRSession>> = null;
+    private _xrFrameObserver: Nullable<Observer<XRFrame>> = null;
     private _referenceQuaternion: Quaternion = Quaternion.Identity();
     private _referencedPosition: Vector3 = new Vector3();
     private _trackingState: WebXRTrackingState = WebXRTrackingState.NOT_TRACKING;
@@ -92,7 +95,7 @@ export class WebXRCamera extends FreeCamera {
         this.freezeProjectionMatrix();
         this._deferOnly = true;
 
-        this._xrSessionManager.onXRSessionInit.add(() => {
+        this._xrSessionInitObserver = this._xrSessionManager.onXRSessionInit.add(() => {
             this._referencedPosition.copyFromFloats(0, 0, 0);
             this._referenceQuaternion.copyFromFloats(0, 0, 0, 1);
             // first frame - camera's y position should be 0 for the correct offset
@@ -103,7 +106,7 @@ export class WebXRCamera extends FreeCamera {
 
         // Check transformation changes on each frame. Callback is added to be first so that the transformation will be
         // applied to the rest of the elements using the referenceSpace object
-        this._xrSessionManager.onXRFrameObservable.add(
+        this._xrFrameObserver = this._xrSessionManager.onXRFrameObservable.add(
             () => {
                 if (this._firstFrame) {
                     this._updateFromXRSession();
@@ -213,6 +216,10 @@ export class WebXRCamera extends FreeCamera {
 
     public override dispose() {
         this._xrSessionManager.onWorldScaleFactorChangedObservable.removeCallback(this._onWorldScaleFactorChanged);
+        this._xrSessionManager.onXRSessionInit.remove(this._xrSessionInitObserver);
+        this._xrSessionInitObserver = null;
+        this._xrSessionManager.onXRFrameObservable.remove(this._xrFrameObserver);
+        this._xrFrameObserver = null;
         super.dispose();
         this._lastXRViewerPose = undefined;
         this.onTrackingStateChanged.clear();
@@ -321,6 +328,33 @@ export class WebXRCamera extends FreeCamera {
                 currentRig.rotationQuaternion.w *= -1;
             }
             Matrix.FromFloat32ArrayToRefScaled(view.projectionMatrix, 0, 1, currentRig._projectionMatrix);
+
+            // WebGPU uses a [0, 1] clip-space depth range (engine.isNDCHalfZRange === true) whereas WebGL/OpenGL uses
+            // [-1, 1]. The rig cameras freeze their projection (see _updateNumberOfRigCameras) and take the XR binding's
+            // projection matrix verbatim, bypassing the engine's range-aware projection builders. If the binding hands
+            // back a [-1, 1]-convention matrix while the engine clips at [0, 1], every fragment with NDC z in [-1, 0)
+            // is clipped and all geometry disappears. On a half-Z engine we therefore detect the convention the binding
+            // actually used and convert a [-1, 1] matrix to [0, 1]. Detection is empirical (coefficient inspection is
+            // provably ambiguous): project the view-space near-plane point through the raw matrix, before the hand
+            // toggle. WebXR view space is right-handed (-Z forward), so the near point is (0, 0, -near); a [-1, 1] matrix
+            // maps it to NDC z ~= -1, a [0, 1] matrix to ~= 0. Assumes a non-reverse-Z projection (near -> 0 or -1),
+            // which UA-provided XR matrices are. WebGL2 (isNDCHalfZRange === false) never enters this block, so its path
+            // is byte-identical.
+            if (this._scene.getEngine().isNDCHalfZRange) {
+                const near = this.minZ;
+                let needsHalfZConversion: boolean;
+                if (near > 0) {
+                    const ndc = Vector3.TransformCoordinatesFromFloatsToRef(0, 0, -near, currentRig._projectionMatrix, TmpVectors.Vector3[0]);
+                    needsHalfZConversion = ndc.z < -0.5;
+                } else {
+                    // depthNear must be > 0 per the WebXR spec; if it is not, the near-plane probe would divide by zero,
+                    // so default to converting (matches the [-1, 1] range current XRGPUBinding implementations return).
+                    needsHalfZConversion = true;
+                }
+                if (needsHalfZConversion) {
+                    currentRig._projectionMatrix._convertProjectionToHalfZRangeInPlace();
+                }
+            }
 
             if (!this._scene.useRightHandedSystem) {
                 currentRig._projectionMatrix.toggleProjectionMatrixHandInPlace();

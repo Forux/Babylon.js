@@ -22,7 +22,7 @@ import { backbufferColorTextureHandle, backbufferDepthStencilTextureHandle } fro
 import { FrameGraphTaskMultiRenderTarget } from "../../frameGraphTaskMultiRenderTarget";
 import { ObjectRenderer } from "../../../Rendering/objectRenderer";
 import { Constants } from "../../../Engines/constants";
-import { ThinDepthPeelingRenderer } from "../../../Rendering/thinDepthPeelingRenderer";
+import { ThinDepthPeelingRenderer } from "../../../Rendering/thinDepthPeelingRenderer.pure";
 import { FrameGraphRenderTarget } from "../../frameGraphRenderTarget";
 
 /**
@@ -400,6 +400,7 @@ export class FrameGraphObjectRendererTask extends FrameGraphTaskMultiRenderTarge
     public override isReady() {
         this._renderer.renderList = this.objectList.meshes;
         this._renderer.particleSystemList = this.objectList.particleSystems;
+        this._renderer.spriteManagerList = this.objectList.spriteManagers ?? null;
 
         return this._renderer.isReadyForRendering(this._textureWidth, this._textureHeight);
     }
@@ -408,6 +409,12 @@ export class FrameGraphObjectRendererTask extends FrameGraphTaskMultiRenderTarge
         return "FrameGraphObjectRendererTask";
     }
 
+    /**
+     * Records the object renderer task into the frame graph.
+     * @param skipCreationOfDisabledPasses defines whether disabled passes should be skipped
+     * @param additionalExecute defines an optional callback executed by the pass
+     * @returns the recorded render pass
+     */
     public record(skipCreationOfDisabledPasses = false, additionalExecute?: (context: FrameGraphRenderContext) => void): FrameGraphRenderPass {
         this._checkParameters();
 
@@ -425,12 +432,13 @@ export class FrameGraphObjectRendererTask extends FrameGraphTaskMultiRenderTarge
         pass.setRenderTarget(targetTextures);
         pass.setRenderTargetDepth(this.depthTexture);
         pass.setInitializeFunc(() => {
-            // Note: we don't use pass.frameGraphRenderTarget.renderTargetWrapper for OIT but recreate our own render target wrapper because this.targetTexture may not be the first one of the wrapper in the geometry renderer task case
+            // OIT composition targets only the caller's color textures, not the geometry attachments of the render pass.
             this._rtForOrderIndependentTransparency = new FrameGraphRenderTarget(this.name + "_oitRT", this._frameGraph.textureManager, this.targetTexture, this.depthTexture);
         });
         pass.setExecuteFunc((context) => {
             this._renderer.renderList = this.objectList.meshes;
             this._renderer.particleSystemList = this.objectList.particleSystems;
+            this._renderer.spriteManagerList = this.objectList.spriteManagers ?? null;
 
             this._updateLayerAndFaceIndices(pass);
 

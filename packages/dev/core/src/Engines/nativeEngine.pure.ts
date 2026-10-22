@@ -25,7 +25,7 @@ export class NativeEngine extends Engine {
      * @internal
      */
     public constructor(options: NativeEngineOptions = {}) {
-        super(null, false, undefined, options.adaptToDeviceRatio);
+        super(null, false, options, options.adaptToDeviceRatio);
 
         this._initializeNativeEngine(options.adaptToDeviceRatio ?? false);
     }
@@ -35,6 +35,13 @@ export class NativeEngine extends Engine {
      */
     public override wrapWebGLTexture(): InternalTexture {
         throw new Error("wrapWebGLTexture is not supported, use wrapNativeTexture instead.");
+    }
+
+    /**
+     * @internal
+     */
+    public override updateWrappedWebGLTexture(): void {
+        throw new Error("updateWrappedWebGLTexture is not supported, use updateWrappedNativeTexture instead.");
     }
 
     /**

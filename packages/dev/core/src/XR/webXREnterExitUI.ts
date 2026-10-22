@@ -3,7 +3,7 @@ import { Observable } from "../Misc/observable";
 import { type IDisposable, type Scene } from "../scene";
 import { type WebXRExperienceHelper } from "./webXRExperienceHelper";
 import { type WebXRRenderTarget, WebXRState } from "./webXRTypes";
-import { Tools } from "../Misc/tools";
+import { Tools } from "../Misc/tools.pure";
 /**
  * Button which can be used to enter a different mode of XR
  */
@@ -72,7 +72,8 @@ export class WebXREnterExitUIOptions {
     ignoreSessionGrantedEvent?: boolean;
 
     /**
-     * If defined, this function will be executed if the UI encounters an error when entering XR
+     * Called with the error from `enterXRAsync` when entering XR through the UI fails.
+     * The button still displays ERROR; the application decides whether to show a message or rebuild with WebGL.
      */
     onError?: (error: any) => void;
 }

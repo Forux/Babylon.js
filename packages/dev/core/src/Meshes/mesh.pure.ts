@@ -3,7 +3,7 @@
 /* eslint-disable jsdoc/require-returns-check */
 import { type Observer, Observable } from "../Misc/observable.pure";
 import { AsyncLoop } from "../Misc/tools.pure";
-import { LoadFile, LoadImage } from "../Misc/fileTools.pure";
+import { LoadImage } from "../Misc/fileTools.pure";
 import { type IAnimatable } from "../Animations/animatable.interface";
 import { DeepCopier } from "../Misc/deepCopier";
 import { Tags } from "../Misc/tags";
@@ -23,6 +23,7 @@ import { SubMesh } from "./subMesh.pure";
 import { type BoundingSphere } from "../Culling/boundingSphere";
 import { type Effect } from "../Materials/effect.pure";
 import { Material } from "../Materials/material.pure";
+import { MaterialHelperGeometryRendering } from "../Materials/materialHelper.geometryrendering";
 import { MultiMaterial } from "../Materials/multiMaterial.pure";
 import { SceneLoaderFlags } from "../Loading/sceneLoaderFlags";
 import { type Skeleton } from "../Bones/skeleton";
@@ -786,6 +787,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             this.metadata = source.metadata;
         }
         this._internalMetadata = source._internalMetadata;
+        this.meshBlendingTag = source.meshBlendingTag;
 
         // Tags
         if (Tags && Tags.HasTags(source)) {
@@ -2866,18 +2868,24 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             effectiveMaterial.bind(world, this);
         }
 
-        if (!effectiveMaterial.backFaceCulling && effectiveMaterial.separateCullingPass) {
-            engine.setState(true, effectiveMaterial.zOffset, false, !reverse, effectiveMaterial.cullBackFaces, effectiveMaterial.stencil, effectiveMaterial.zOffsetUnits);
-            this._processRendering(this, subMesh, effect, fillMode, batch, hardwareInstancedRendering, this._onBeforeDraw, this._internalMeshDataInfo._effectiveMaterial);
-            engine.setState(true, effectiveMaterial.zOffset, false, reverse, effectiveMaterial.cullBackFaces, effectiveMaterial.stencil, effectiveMaterial.zOffsetUnits);
+        try {
+            if (MaterialHelperGeometryRendering._BindAttachmentsForEffect(engine, effect)) {
+                if (!effectiveMaterial.backFaceCulling && effectiveMaterial.separateCullingPass) {
+                    engine.setState(true, effectiveMaterial.zOffset, false, !reverse, effectiveMaterial.cullBackFaces, effectiveMaterial.stencil, effectiveMaterial.zOffsetUnits);
+                    this._processRendering(this, subMesh, effect, fillMode, batch, hardwareInstancedRendering, this._onBeforeDraw, this._internalMeshDataInfo._effectiveMaterial);
+                    engine.setState(true, effectiveMaterial.zOffset, false, reverse, effectiveMaterial.cullBackFaces, effectiveMaterial.stencil, effectiveMaterial.zOffsetUnits);
 
-            if (this._internalMeshDataInfo._onBetweenPassObservable) {
-                this._internalMeshDataInfo._onBetweenPassObservable.notifyObservers(subMesh);
+                    if (this._internalMeshDataInfo._onBetweenPassObservable) {
+                        this._internalMeshDataInfo._onBetweenPassObservable.notifyObservers(subMesh);
+                    }
+                }
+
+                // Draw
+                this._processRendering(this, subMesh, effect, fillMode, batch, hardwareInstancedRendering, this._onBeforeDraw, this._internalMeshDataInfo._effectiveMaterial);
             }
+        } finally {
+            MaterialHelperGeometryRendering._RestoreAttachments(engine);
         }
-
-        // Draw
-        this._processRendering(this, subMesh, effect, fillMode, batch, hardwareInstancedRendering, this._onBeforeDraw, this._internalMeshDataInfo._effectiveMaterial);
 
         // Unbind
         this._internalMeshDataInfo._effectiveMaterial.unbind();
@@ -3098,9 +3106,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         const getBinaryData = this.delayLoadingFile.indexOf(".babylonbinarymeshdata") !== -1;
 
-        LoadFile(
-            this.delayLoadingFile,
-            (data) => {
+        void (async () => {
+            try {
+                const data = await scene._loadDelayedFileAsync(this.delayLoadingFile, getBinaryData, true);
                 if (data instanceof ArrayBuffer) {
                     this._delayLoadingFunction(data, this);
                 } else {
@@ -3114,11 +3122,17 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
                 this.delayLoadState = Constants.DELAYLOADSTATE_LOADED;
                 scene.removePendingData(this);
-            },
-            () => {},
-            scene.offlineProvider,
-            getBinaryData
-        );
+            } catch (error) {
+                // Remove the pending data so the scene can still become ready.
+                // The state is intentionally left as LOADING so a persistently failing file is not re-fetched every frame.
+                scene.removePendingData(this);
+                // Don't log when the scene is being disposed: in-flight requests are aborted as part of normal teardown.
+                if (!scene.isDisposed) {
+                    Logger.Error(`Unable to delay load geometry data for mesh "${this.name}" from "${this.delayLoadingFile}": ${error}`);
+                }
+            }
+        })();
+
         return this;
     }
 
@@ -4208,6 +4222,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         if (this.metadata) {
             serializationObject.metadata = this.metadata;
         }
+        if (this.meshBlendingTag !== 0) {
+            serializationObject.meshBlendingTag = this.meshBlendingTag;
+        }
 
         // Instances
         serializationObject.instances = [];
@@ -4389,10 +4406,10 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 if (this.geometry.isVerticesDataPresent(VertexBuffer.TangentKind + index)) {
                     this.geometry.removeVerticesData(VertexBuffer.TangentKind + index);
                 }
-                if (this.geometry.isVerticesDataPresent(VertexBuffer.UVKind + index)) {
+                if (this.geometry.isVerticesDataPresent(VertexBuffer.UVKind + "_" + index)) {
                     this.geometry.removeVerticesData(VertexBuffer.UVKind + "_" + index);
                 }
-                if (this.geometry.isVerticesDataPresent(VertexBuffer.UV2Kind + index)) {
+                if (this.geometry.isVerticesDataPresent(VertexBuffer.UV2Kind + "_" + index)) {
                     this.geometry.removeVerticesData(VertexBuffer.UV2Kind + "_" + index);
                 }
                 if (this.geometry.isVerticesDataPresent(VertexBuffer.ColorKind + index)) {
@@ -4525,6 +4542,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         if (parsedMesh.metadata !== undefined) {
             mesh.metadata = parsedMesh.metadata;
+        }
+        if (parsedMesh.meshBlendingTag !== undefined) {
+            mesh.meshBlendingTag = parsedMesh.meshBlendingTag;
         }
 
         if (parsedMesh.rotationQuaternion) {

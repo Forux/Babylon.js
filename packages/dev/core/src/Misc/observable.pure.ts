@@ -273,9 +273,7 @@ export class Observable<T> implements IReadonlyObservable<T> {
 
         // If the observable was already triggered and the observable is set to notify if triggered, notify the new observer
         if (this._hasNotified && this.notifyIfTriggered) {
-            if (this._lastNotifiedValue !== undefined) {
-                this.notifyObserver(observer, this._lastNotifiedValue);
-            }
+            this.notifyObserver(observer, this._lastNotifiedValue as T);
         }
 
         // attach the remove function to the observer
@@ -532,11 +530,3 @@ export class Observable<T> implements IReadonlyObservable<T> {
         return false;
     }
 }
-
-// #region GENERATED_SIDE_EFFECT_STUBS — do not edit, regenerate with `npm run generate:side-effect-stubs`
-import { _MissingSideEffect } from "./devTools";
-
-Observable.prototype.notifyObserversWithPromise ??= _MissingSideEffect("Observable", "notifyObserversWithPromise") as any;
-Observable.prototype.runCoroutineAsync ??= _MissingSideEffect("Observable", "runCoroutineAsync") as any;
-Observable.prototype.cancelAllCoroutines ??= _MissingSideEffect("Observable", "cancelAllCoroutines") as any;
-// #endregion GENERATED_SIDE_EFFECT_STUBS

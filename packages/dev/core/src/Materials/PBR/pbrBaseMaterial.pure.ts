@@ -48,6 +48,9 @@ import {
     BindMorphTargetParameters,
     BindTextureMatrix,
     BindIBLParameters,
+    //>> VRNET
+    BindReflectionMeshBoundingBox,
+    //<< VRNET
     BindIBLSamplers,
     HandleFallbacksForShadows,
     PrepareAttributesForBakedVertexAnimation,
@@ -1966,6 +1969,12 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         const hexParams = this.textureRepetitionHexTilingParams;
         this._uniformBuffer.updateFloat4("vTextureRepetitionHexTilingParams", hexParams[0], hexParams[1], hexParams[2], hexParams[3]);
 
+        //>> VRNET
+        // The world box of the mesh this draw shows, read by box-projected local cubemaps: a per-mesh value, so it is
+        // written with every draw, also where the material does not bind anew.
+        BindReflectionMeshBoundingBox(effect, this._uniformBuffer, subMesh);
+        //<< VRNET
+
         this._eventInfo.subMesh = subMesh;
         this._callbackPluginEventHardBindForSubMesh(this._eventInfo);
 
@@ -2072,22 +2081,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                         }
                     }
 
-                    //>> VRNET
-                    BindIBLParameters(
-                        scene,
-                        defines,
-                        ubo,
-                        mesh.getBoundingInfo().boundingBox,
-                        this._reflectionColor,
-                        reflectionTexture,
-                        this.realTimeFiltering,
-                        true,
-                        true,
-                        true,
-                        true,
-                        true
-                    );
-                    //<< VRNET
+                    BindIBLParameters(scene, defines, ubo, this._reflectionColor, reflectionTexture, this.realTimeFiltering, true, true, true, true, true);
                 }
 
                 // Point size

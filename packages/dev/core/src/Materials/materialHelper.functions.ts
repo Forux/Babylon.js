@@ -23,7 +23,9 @@ import { type CubeTexture } from "./Textures/cubeTexture";
 import { type Color3 } from "core/Maths/math.color";
 import { ShaderLanguage } from "./shaderLanguage";
 import { type Camera } from "../Cameras/camera";
-import { type BoundingBox } from "../Culling/boundingBox";
+//>> VRNET
+import { type SubMesh } from "../Meshes/subMesh";
+//<< VRNET
 
 /**
  * Binds the logarithmic depth information from the scene to the effect for the given defines.
@@ -271,14 +273,56 @@ export function BindSceneUniformBuffer(effect: Effect, sceneUbo: UniformBuffer):
     sceneUbo.bindToEffect(effect, "Scene");
 }
 
+//>> VRNET
+const _EffectReadsReflectionMeshBox = new WeakMap<Effect, boolean>();
+
+/**
+ * Whether an effect reads the world bounding box of the drawn mesh that box-projected local cubemaps use, from the
+ * defines the effect was compiled with. While a material compiles a new effect, the previous one keeps drawing, and its
+ * defines can differ from the submesh's material defines, which already hold the new state. Cached per effect once the
+ * effect is ready, as the fallbacks of a failed compilation can still change its defines.
+ * @param effect The effect that draws
+ * @returns Whether the effect reads `vBoundingBoxMin` and `vBoundingBoxMax`
+ */
+function EffectReadsReflectionMeshBox(effect: Effect): boolean {
+    const cached = _EffectReadsReflectionMeshBox.get(effect);
+    if (cached !== undefined) {
+        return cached;
+    }
+    const defines = new Set(effect.defines.split("\n").map((line) => line.trim()));
+    const reads = defines.has("#define REFLECTION") && defines.has("#define REFLECTIONMAP_CUBIC") && defines.has("#define USE_LOCAL_REFLECTIONMAP_CUBIC");
+    if (effect.isReady()) {
+        _EffectReadsReflectionMeshBox.set(effect, reads);
+    }
+    return reads;
+}
+
+/**
+ * Binds the world bounding box of the mesh a draw shows (`vBoundingBoxMin`, `vBoundingBoxMax`), which box-projected
+ * local cubemaps read. It is a per-mesh value: call it with every draw, also where the material does not bind anew and
+ * where a frozen material's uniform buffer is in sync, before the material's uniform buffer is updated. A box equal to
+ * the one the buffer (or, without uniform buffers, the effect) already holds marks nothing for upload.
+ * The mesh shown is `subMesh.getEffectiveMesh()`, so an instance drawn on its own reads its own box; a batch of
+ * hardware instances and the thin instances of a mesh are one draw and read the box of their source mesh.
+ * @param effect The effect that draws
+ * @param ubo The material's uniform buffer, bound to the effect
+ * @param subMesh The submesh being drawn
+ */
+export function BindReflectionMeshBoundingBox(effect: Effect, ubo: UniformBuffer, subMesh: SubMesh): void {
+    if (!EffectReadsReflectionMeshBox(effect)) {
+        return;
+    }
+    const boundingBox = subMesh.getEffectiveMesh().getBoundingInfo().boundingBox;
+    ubo.updateVector3("vBoundingBoxMax", boundingBox.maximumWorld);
+    ubo.updateVector3("vBoundingBoxMin", boundingBox.minimumWorld);
+}
+//<< VRNET
+
 /**
  * Update parameters for IBL
  * @param scene The scene
  * @param defines The list of shader defines for the material
  * @param ubo The uniform buffer to update
- //>> VRNET
- * @param boundingBox The bounding box of the object
- //<< VRNET
  * @param reflectionColor The color to use for the reflection
  * @param reflectionTexture The IBL texture
  * @param realTimeFiltering Whether realtime filtering of IBL texture is being used
@@ -293,9 +337,6 @@ export function BindIBLParameters(
     scene: Scene,
     defines: any,
     ubo: UniformBuffer,
-    //>> VRNET
-    boundingBox: BoundingBox,
-    //<< VRNET
     reflectionColor: Color3,
     reflectionTexture: Nullable<BaseTexture> = null,
     realTimeFiltering: boolean = false,
@@ -317,8 +358,6 @@ export function BindIBLParameters(
                 ubo.updateVector3("vReflectionPosition", cubeTexture.boundingBoxPosition);
                 //>> VRNET
                 ubo.updateVector3("vReflectionOffset", cubeTexture.boundingBoxOffset);
-                ubo.updateVector3("vBoundingBoxMax", boundingBox.maximumWorld);
-                ubo.updateVector3("vBoundingBoxMin", boundingBox.minimumWorld);
                 //<< VRNET
                 ubo.updateVector3("vReflectionSize", cubeTexture.boundingBoxSize);
             }

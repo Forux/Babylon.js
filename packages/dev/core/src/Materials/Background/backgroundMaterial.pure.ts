@@ -976,23 +976,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
                         BindTextureMatrix(this._diffuseTexture, this._uniformBuffer, "diffuse");
                     }
 
-                    //>> VRNET
-                    BindIBLParameters(
-                        scene,
-                        defines,
-                        this._uniformBuffer,
-                        mesh.getBoundingInfo().boundingBox,
-                        Color3.White(),
-                        reflectionTexture,
-                        false,
-                        true,
-                        false,
-                        false,
-                        false,
-                        false,
-                        this._reflectionBlur
-                    );
-                    //<< VRNET
+                    BindIBLParameters(scene, defines, this._uniformBuffer, Color3.White(), reflectionTexture, false, true, false, false, false, false, this._reflectionBlur);
                 }
 
                 if (this.shadowLevel > 0) {

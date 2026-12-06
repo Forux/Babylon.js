@@ -39,6 +39,9 @@ import {
     BindMorphTargetParameters,
     BindTextureMatrix,
     BindIBLParameters,
+    //>> VRNET
+    BindReflectionMeshBoundingBox,
+    //<< VRNET
     HandleFallbacksForShadows,
     PrepareAttributesForBakedVertexAnimation,
     PrepareAttributesForBones,
@@ -1420,6 +1423,12 @@ export class StandardMaterial extends StandardMaterialBase {
         const hexParams = this.textureRepetitionHexTilingParams;
         this._uniformBuffer.updateFloat4("vTextureRepetitionHexTilingParams", hexParams[0], hexParams[1], hexParams[2], hexParams[3]);
 
+        //>> VRNET
+        // The world box of the mesh this draw shows, read by box-projected local cubemaps: a per-mesh value, so it is
+        // written with every draw, also where the material does not bind anew.
+        BindReflectionMeshBoundingBox(effect, this._uniformBuffer, subMesh);
+        //<< VRNET
+
         this._eventInfo.subMesh = subMesh;
         this._callbackPluginEventHardBindForSubMesh(this._eventInfo);
 
@@ -1501,23 +1510,7 @@ export class StandardMaterial extends StandardMaterialBase {
                         BindTextureMatrix(this._opacityTexture, ubo, "opacity");
                     }
 
-                    //>> VRNET
-                    BindIBLParameters(
-                        scene,
-                        defines,
-                        ubo,
-                        mesh.getBoundingInfo().boundingBox,
-                        Color3.White(),
-                        this._reflectionTexture,
-                        false,
-                        false,
-                        true,
-                        false,
-                        false,
-                        false,
-                        this.roughness
-                    );
-                    //<< VRNET
+                    BindIBLParameters(scene, defines, ubo, Color3.White(), this._reflectionTexture, false, false, true, false, false, false, this.roughness);
                     if (!this._reflectionTexture || !StandardMaterial.ReflectionTextureEnabled) {
                         ubo.updateFloat2("vReflectionInfos", 0.0, this.roughness);
                     }

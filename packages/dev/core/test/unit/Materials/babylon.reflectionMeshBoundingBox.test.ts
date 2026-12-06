@@ -199,6 +199,51 @@ describe.each([
             expectOwnBoxes(draws);
         });
 
+        // With uniform buffers, a frozen material whose buffer is in sync skips rewriting its material-level uniforms
+        // when it binds anew; a different box must not undo that, so it is written after that check.
+        it.runIf(useUbo)("keeps a frozen material's uniforms unwritten when the box differs between two of its meshes", async () => {
+            const material = createMaterial(scene, createProbe());
+            const other = new StandardMaterial("other", scene);
+            // Drawn in creation order, so the other material is drawn between the two meshes and the second binds anew.
+            scene.setRenderingOrder(0, (a, b) => a.getMesh().uniqueId - b.getMesh().uniqueId);
+            const first = CreateBox("first", { size: 1 }, scene);
+            first.position.x = -4;
+            const between = CreateBox("between", { size: 1 }, scene);
+            between.material = other;
+            const second = CreateBox("second", { size: 2 }, scene);
+            second.position.x = 4;
+            first.material = material;
+            second.material = material;
+            await scene.whenReadyAsync();
+            scene.render();
+            material.freeze();
+            scene.render();
+            scene.render();
+
+            const draws = recordDraws(material);
+            const ubo = (material as unknown as { _uniformBuffer: Record<string, unknown> })._uniformBuffer;
+            const written: string[][] = [];
+            // Values the materials write with every draw (OpenPBR's thickness scales with the mesh's world matrix).
+            const perDraw = new Set(["cameraInfo", "vTextureRepetitionHexTilingParams", "vGeometryThickness", "vBoundingBoxMin", "vBoundingBoxMax"]);
+            for (const method of Object.keys(ubo).filter((key) => key.startsWith("update") && typeof ubo[key] === "function")) {
+                const original = ubo[method] as (name: string, ...rest: unknown[]) => void;
+                ubo[method] = function (this: unknown, name: string, ...rest: unknown[]) {
+                    if (!perDraw.has(name) && draws.length > 0) {
+                        written[draws.length - 1] ??= [];
+                        written[draws.length - 1].push(name);
+                    }
+                    return original.call(this, name, ...rest);
+                };
+            }
+            scene.render();
+            scene.render();
+
+            expect(draws.map((draw) => draw.mesh.name)).toEqual(["first", "second", "first", "second"]);
+            expect(draws.every((draw) => draw.mustRebind)).toBe(true);
+            expectOwnBoxes(draws);
+            expect(written.flat()).toEqual([]);
+        });
+
         it("writes no box where the drawing effect does not read it", async () => {
             // A probe without a box is not box-projected, so the effect has no USE_LOCAL_REFLECTIONMAP_CUBIC.
             const material = createMaterial(scene, createProbe(false));

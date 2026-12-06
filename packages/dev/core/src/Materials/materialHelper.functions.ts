@@ -300,10 +300,12 @@ function EffectReadsReflectionMeshBox(effect: Effect): boolean {
 /**
  * Binds the world bounding box of the mesh a draw shows (`vBoundingBoxMin`, `vBoundingBoxMax`), which box-projected
  * local cubemaps read. It is a per-mesh value: call it with every draw, also where the material does not bind anew and
- * where a frozen material's uniform buffer is in sync, before the material's uniform buffer is updated. A box equal to
- * the one the buffer (or, without uniform buffers, the effect) already holds marks nothing for upload.
- * The mesh shown is `subMesh.getEffectiveMesh()`, so an instance drawn on its own reads its own box; a batch of
- * hardware instances and the thin instances of a mesh are one draw and read the box of their source mesh.
+ * where a frozen material's uniform buffer is in sync, after the material's own uniform writes (so that a frozen
+ * material in sync still skips them) and before its uniform buffer is updated. A box equal to the one the buffer (or,
+ * without uniform buffers, the effect) already holds marks nothing for upload.
+ * The mesh shown is `subMesh.getEffectiveMesh()`, so an instance drawn on its own (a mirrored one) reads its own box.
+ * A batch of hardware instances and the thin instances of a mesh are one draw and read the box of their source mesh,
+ * and so do instances drawn one by one without hardware instancing, for which the mesh rebinds only the world matrix.
  * @param effect The effect that draws
  * @param ubo The material's uniform buffer, bound to the effect
  * @param subMesh The submesh being drawn

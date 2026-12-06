@@ -2569,12 +2569,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const hexParams = this.textureRepetitionHexTilingParams;
         this._uniformBuffer.updateFloat4("vTextureRepetitionHexTilingParams", hexParams[0], hexParams[1], hexParams[2], hexParams[3]);
 
-        //>> VRNET
-        // The world box of the mesh this draw shows, read by box-projected local cubemaps: a per-mesh value, so it is
-        // written with every draw, also where the material does not bind anew.
-        BindReflectionMeshBoundingBox(effect, this._uniformBuffer, subMesh);
-        //<< VRNET
-
         this._eventInfo.subMesh = subMesh;
         this._callbackPluginEventHardBindForSubMesh(this._eventInfo);
 
@@ -2752,6 +2746,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             BindLogDepth(defines, this._activeEffect, scene);
         }
 
+        //>> VRNET
+        // The world box of the mesh this draw shows, read by box-projected local cubemaps: a per-mesh value, so it is
+        // written with every draw, also where the material does not bind anew. Written after the material-level
+        // block above, so that a frozen material whose uniform buffer is in sync still skips that block.
+        BindReflectionMeshBoundingBox(effect, this._uniformBuffer, subMesh);
+        //<< VRNET
         this._afterBind(mesh, this._activeEffect, subMesh);
 
         ubo.update();

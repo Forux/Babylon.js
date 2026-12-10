@@ -28,6 +28,9 @@ import {
     BindMorphTargetParameters,
     BindTextureMatrix,
     BindIBLParameters,
+    //>> VRNET
+    BindReflectionMeshBoundingBox,
+    //<< VRNET
     BindIBLSamplers,
     HandleFallbacksForShadows,
     PrepareAttributesForBakedVertexAnimation,
@@ -2611,22 +2614,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                         }
                     }
 
-                    //>> VRNET
-                    BindIBLParameters(
-                        scene,
-                        defines,
-                        ubo,
-                        mesh.getBoundingInfo().boundingBox,
-                        Color3.White(),
-                        radianceTexture,
-                        this.realTimeFiltering,
-                        true,
-                        true,
-                        true,
-                        true,
-                        true
-                    );
-                    //<< VRNET
+                    BindIBLParameters(scene, defines, ubo, Color3.White(), radianceTexture, this.realTimeFiltering, true, true, true, true, true);
                 }
 
                 // Point size
@@ -2758,6 +2746,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             BindLogDepth(defines, this._activeEffect, scene);
         }
 
+        //>> VRNET
+        // The world box of the mesh this draw shows, read by box-projected local cubemaps: a per-mesh value, so it is
+        // written with every draw, also where the material does not bind anew. Written after the material-level
+        // block above, so that a frozen material whose uniform buffer is in sync still skips that block.
+        BindReflectionMeshBoundingBox(effect, this._uniformBuffer, subMesh);
+        //<< VRNET
         this._afterBind(mesh, this._activeEffect, subMesh);
 
         ubo.update();

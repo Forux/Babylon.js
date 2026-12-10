@@ -44,8 +44,8 @@ uniform Material
 	vec3 vReflectionPosition;
 	//>> VRNET
 	vec3 vReflectionOffset;
-	vec3 vBoundinxBoxMax;
-	vec3 vBoundinxBoxMin;
+	vec3 vBoundingBoxMax;
+	vec3 vBoundingBoxMin;
 	//<< VRNET
 	vec3 vReflectionSize;
 	

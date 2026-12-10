@@ -89,8 +89,8 @@ uniform vec4 emissiveRightColor;
             uniform vec3 vReflectionPosition;
             //>> VRNET
             uniform vec3 vReflectionOffset;
-            uniform vec3 vBoundinxBoxMax;
-            uniform vec3 vBoundinxBoxMin;
+            uniform vec3 vBoundingBoxMax;
+            uniform vec3 vBoundingBoxMin;
             //<< VRNET
             uniform vec3 vReflectionSize; 
         #endif
